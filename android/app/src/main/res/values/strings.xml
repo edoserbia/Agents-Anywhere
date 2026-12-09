@@ -617,6 +617,9 @@
     <string name="files_terminal_clear">Clear terminal</string>
     <string name="files_loading">Loading files...</string>
     <string name="files_empty_directory">This directory is empty.</string>
+    <string name="files_markdown_mode">Markdown</string>
+    <string name="files_source_mode">Source</string>
+    <string name="files_word_wrap">Word wrap</string>
     <string name="files_loading_file">Loading file...</string>
     <string name="files_binary_preview_unavailable">This file cannot be previewed.</string>
     <string name="files_open_file_to_preview">Open a file to preview it.</string>

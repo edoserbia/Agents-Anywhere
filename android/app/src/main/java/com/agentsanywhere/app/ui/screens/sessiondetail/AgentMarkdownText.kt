@@ -126,6 +126,7 @@ internal fun AgentMarkdownText(
     darkMode: Boolean,
     onOpenFile: (String) -> Unit = {},
     compact: Boolean = false,
+    webLinksOnly: Boolean = false,
 ) {
     val uriHandler = LocalUriHandler.current
     val document = remember(text) {
@@ -133,7 +134,9 @@ internal fun AgentMarkdownText(
     }
     val styles = markdownStyles(darkMode, compact)
     val openUrl: (String) -> Unit = { url ->
-        runCatching { uriHandler.openUri(url) }
+        if (!webLinksOnly || url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) {
+            runCatching { uriHandler.openUri(url) }
+        }
     }
 
     Column(

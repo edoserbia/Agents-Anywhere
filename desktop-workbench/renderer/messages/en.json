@@ -1942,6 +1942,9 @@
     }
   },
   "preview": {
+    "markdownMode": "Markdown",
+    "sourceMode": "Source",
+    "wordWrap": "Word wrap",
     "home": "Home",
     "title": "Preview",
     "loading": "Loading...",

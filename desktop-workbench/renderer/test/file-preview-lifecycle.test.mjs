@@ -22,7 +22,7 @@ const models = []
 globalThis.previewMonacoMock = {
   languages: { getLanguages: () => [], register() {}, setMonarchTokensProvider() {} },
   editor: {
-    defineTheme() {}, setTheme() {},
+    defineTheme() {}, setTheme() {}, ScrollType: { Immediate: 0 },
     createModel(content) {
       const model = { content, disposed: false, dispose() { this.disposed = true }, validatePosition: x => x }
       models.push(model)
@@ -35,6 +35,9 @@ globalThis.previewMonacoMock = {
         getValue() { return this.model?.content ?? "" },
         updateOptions(options) { this.options = { ...this.options, ...options } },
         onDidChangeModelContent(fn) { change = fn; return { dispose() {} } },
+        replaceValue(value) { this.model.content = value; change?.() },
+        setPosition(position) { this.position = position }, revealPositionInCenter() {},
+        getAction() { return { run: () => { this.searchOpened = true } } },
         focus() {}, dispose() { this.disposed = true },
       }
       editors.push(editor)
@@ -440,6 +443,85 @@ test("new file tabs share the tree and split while preserving drafts in existing
   await f.render({ ...props, tabs: [a], activeTabId: "a" })
   assert.equal(editorB.disposed, true)
   assert.equal(editorA.disposed, false)
+})
+
+test("session Markdown files render safely and preserve the Monaco draft across view and wrap changes", async t => {
+  const content = [
+    "# Fixture heading",
+    "",
+    "- [x] Done",
+    "",
+    "| Name | Value |",
+    "| --- | --- |",
+    "| Row | Cell |",
+    "",
+    "```js",
+    "const answer = 42",
+    "```",
+    "",
+    "[Docs](https://fixture.example/docs) [Unsafe](javascript:alert%281%29) ![Alt text](https://fixture.example/pixel.png)",
+    "",
+    '<iframe src="https://fixture.example/raw"></iframe>',
+  ].join("\n")
+  const path = "/repo/README.MD"
+  const button = (host, name) => [...host.querySelectorAll("button")].find(b => b.textContent.trim() === name || b.getAttribute("aria-label") === name)
+  const writes = []
+  t.mock.method(dashboardApi, "connectorFsList", async () => ({ result: { path: "/repo", entries: [] } }))
+  t.mock.method(dashboardApi, "connectorFsReadText", async () => ({ ...textFile(path), content }))
+  t.mock.method(dashboardApi, "connectorFsWrite", async (_token, _id, _root, request) => {
+    writes.push(request)
+    return { result: { sha256: "saved", bytesWritten: request.content.length } }
+  })
+  const f = await fixture(t, SessionFilesWorkspace)
+  const tab = createSessionFilePreviewTab("md", { source: "workspace", root: "/repo", path, name: "README.MD", browsePath: "/repo" })
+  await f.render({ token: "fixture", connectorId: "connector", root: "/repo", tabs: [tab], activeTabId: "md", onDirtyChange() {}, onTitleChange() {}, onPinTab() {}, onOpenFilePreview() {} })
+  const panel = f.host.querySelector('[data-file-tab-id="md"]')
+  assert.equal(panel.querySelector("article h1")?.textContent, "Fixture heading")
+  assert.equal(panel.querySelector("article table td")?.textContent, "Row")
+  assert.equal(panel.querySelector("article pre code")?.textContent, "const answer = 42\n")
+  assert.equal(panel.querySelector("article input:checked")?.disabled, true)
+  assert.equal(panel.querySelector("article a")?.getAttribute("href"), "https://fixture.example/docs")
+  assert.equal(panel.querySelectorAll("article a").length, 1)
+  assert.equal(panel.querySelector("article iframe, article img"), null)
+  assert.match(panel.querySelector("article").textContent, /Alt text/)
+
+  const editor = editors.at(-1)
+  const model = editor.model
+  assert.equal(editor.options.wordWrap, "off")
+  await act(async () => button(panel, "Edit").click())
+  assert.equal(panel.querySelector("article"), null)
+  const wrap = panel.querySelector('[role="switch"][aria-label="Word wrap"]')
+  await act(async () => wrap.click())
+  assert.equal(editor.options.wordWrap, "on")
+  await act(async () => editor.replaceValue("# Updated draft"))
+  await act(async () => button(panel, "Markdown").click())
+  assert.equal(panel.querySelector("article h1")?.textContent, "Updated draft")
+  await act(async () => button(panel, "Source").click())
+  assert.equal(editor.model, model)
+  assert.equal(editor.getValue(), "# Updated draft")
+  await act(async () => button(panel, "Markdown").click())
+  await act(async () => button(panel, "Save").click())
+  assert.deepEqual(writes, [{ path, content: "# Updated draft", ifMatch: path }])
+  assert.equal(panel.querySelector("article h1")?.textContent, "Updated draft")
+})
+
+test("Markdown line links start in source and search switches the reader to source", async t => {
+  t.mock.method(dashboardApi, "connectorFsReadText", async (_token, _id, _root, path) => ({ ...textFile(path), content: "# Linked heading\n\nBody" }))
+  const f = await fixture(t, FilePreviewSurface)
+  const initialLocation = { lineNumber: 3, column: 2 }
+  await f.render({ token: "fixture", connectorId: "connector", root: "/repo", initialPath: "/repo/guide.markdown", initialLocation, readOnly: true })
+  const editor = editors.at(-1)
+  assert.deepEqual(editor.position, initialLocation)
+  assert.equal(f.host.querySelector("article"), null)
+  await act(async () => f.host.querySelector('[aria-label="Markdown"]').click())
+  assert.equal(f.host.querySelector("article h1")?.textContent, "Linked heading")
+  await act(async () => {
+    f.host.querySelector('[aria-label="Search"]').click()
+    await new Promise(resolve => window.requestAnimationFrame(resolve))
+  })
+  assert.equal(f.host.querySelector("article"), null)
+  assert.equal(editor.searchOpened, true)
+  assert.equal(editor.options.readOnly, true)
 })
 
 test.after(() => { mockHooks.deregister(); sourceHooks.deregister() })

@@ -1942,6 +1942,9 @@
     }
   },
   "preview": {
+    "markdownMode": "Markdown",
+    "sourceMode": "源码",
+    "wordWrap": "自动换行",
     "home": "首页",
     "title": "预览",
     "loading": "加载中...",

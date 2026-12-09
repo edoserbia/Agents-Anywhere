@@ -615,6 +615,9 @@
     <string name="files_terminal_clear">清空终端</string>
     <string name="files_loading">正在加载文件...</string>
     <string name="files_empty_directory">这个目录是空的。</string>
+    <string name="files_markdown_mode">Markdown</string>
+    <string name="files_source_mode">源码</string>
+    <string name="files_word_wrap">自动换行</string>
     <string name="files_loading_file">正在加载文件...</string>
     <string name="files_binary_preview_unavailable">这个文件无法预览。</string>
     <string name="files_open_file_to_preview">打开文件后可在这里预览。</string>
