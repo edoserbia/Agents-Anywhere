@@ -15,6 +15,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -29,11 +30,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,6 +49,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -1078,7 +1083,7 @@ private fun PreviewBreadcrumb(
 }
 
 @Composable
-private fun PreviewCard(
+internal fun PreviewCard(
     file: FileEntry,
     preview: TextFile?,
     loading: Boolean,
@@ -1096,6 +1101,12 @@ private fun PreviewCard(
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var copied by remember(file.path) { mutableStateOf(false) }
+    val previewName = preview?.name.orEmpty().ifBlank { file.name }
+    val markdownFile = previewName.endsWith(".md", ignoreCase = true) ||
+        previewName.endsWith(".markdown", ignoreCase = true)
+    var sourceMode by rememberSaveable(file.path) { mutableStateOf(false) }
+    var wordWrap by rememberSaveable(file.path) { mutableStateOf(false) }
+    val showMarkdown = markdownFile && !sourceMode && !searchOpen
     val cardBackground = if (darkMode) Color(0xFF09090B) else Color.White
     val border = if (darkMode) Color(0xFF27272A) else Color(0xFFE7E5E0)
     Column(
@@ -1123,6 +1134,35 @@ private fun PreviewCard(
                 }
             },
         )
+        if (!loading && error == null && preview != null && !preview.binary) {
+            FlowRow(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (markdownFile) {
+                    FilterChip(
+                        selected = showMarkdown,
+                        onClick = {
+                            sourceMode = false
+                            if (searchOpen) onToggleSearch()
+                        },
+                        label = { Text(stringResource(R.string.files_markdown_mode)) },
+                    )
+                    FilterChip(
+                        selected = !showMarkdown,
+                        onClick = { sourceMode = true },
+                        label = { Text(stringResource(R.string.files_source_mode)) },
+                    )
+                }
+                if (!showMarkdown) {
+                    FilterChip(
+                        selected = wordWrap,
+                        onClick = { wordWrap = !wordWrap },
+                        label = { Text(stringResource(R.string.files_word_wrap)) },
+                    )
+                }
+            }
+        }
         if (searchOpen) {
             InlineFileSearchControls(
                 query = searchQuery,
@@ -1144,10 +1184,21 @@ private fun PreviewCard(
                 error != null -> PreviewMessage(error, darkMode)
                 preview?.binary == true -> PreviewMessage(stringResource(R.string.files_binary_preview_unavailable), darkMode)
                 preview == null -> PreviewMessage(stringResource(R.string.files_open_file_to_preview), darkMode)
+                showMarkdown -> key(file.path) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp),
+                    ) {
+                        AgentMarkdownText(text = preview.content, darkMode = darkMode, webLinksOnly = true)
+                    }
+                }
                 else -> SoraFilePreview(
                     text = preview.content,
-                    languageHint = preview.name.ifBlank { file.name },
+                    languageHint = previewName,
                     darkMode = darkMode,
+                    wordWrap = wordWrap,
                     searchQuery = if (searchOpen) searchQuery else "",
                     searchController = searchController,
                     onSearchResult = onSearchResult,

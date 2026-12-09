@@ -30,6 +30,7 @@ import { Label } from "@/components/ui/label"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Spinner } from "@/components/ui/spinner"
 import { Switch } from "@/components/ui/switch"
+import { FilePreviewMarkdown, isMarkdownFile } from "@/components/file-preview-markdown"
 import { MonacoCodeView, type MonacoCodeViewApi } from "@/components/monaco-code-view"
 import { filePreviewLocation, type FilePreviewLocation } from "@/lib/file-preview-location"
 import { openNativeFilePreviewWindow } from "@/lib/file-preview-window"
@@ -56,6 +57,8 @@ type BinaryFileInfo = {
 }
 
 const TEXT_MAX_BYTES = 1_000_000
+const WRAPPED_SOURCE = { wordWrap: "on" } as const
+const UNWRAPPED_SOURCE = { wordWrap: "off" } as const
 
 export function FilePreviewPage() {
   const params = useRouteSearchParams()
@@ -194,6 +197,9 @@ export function FilePreviewSurface({
   const [loadedPath, setLoadedPath] = React.useState<string | null>(null)
   const pendingFile = loadingFile || loadedPath !== path
   const [editMode, setEditMode] = React.useState(false)
+  const [view, setView] = React.useState<{ key: string; mode: "markdown" | "source" } | null>(null)
+  const [wordWrap, setWordWrap] = React.useState(false)
+  const [draft, setDraft] = React.useState<string | null>(null)
   const [dirty, setDirty] = React.useState(false)
   const [saving, setSaving] = React.useState(false)
   const [saveError, setSaveError] = React.useState<string | null>(null)
@@ -201,6 +207,11 @@ export function FilePreviewSurface({
   const [savedFlash, setSavedFlash] = React.useState(false)
   const [copied, setCopied] = React.useState(false)
   const embeddedEditModeId = React.useId()
+  const wordWrapId = React.useId()
+  const location = path === routePath ? initialLocation : undefined
+  const viewKey = JSON.stringify([path, location?.lineNumber, location?.column])
+  const markdownFile = state.kind === "text" && isMarkdownFile(state.file.name || name)
+  const showMarkdown = markdownFile && (view?.key === viewKey ? view.mode === "markdown" : !location)
   const editorRef = React.useRef<MonacoCodeViewApi | null>(null)
   const editorInitialContentRef = React.useRef("")
   const objectUrlRef = React.useRef<string | null>(null)
@@ -228,6 +239,8 @@ export function FilePreviewSurface({
     setLoadingFile(true)
     setState((previous) => previous.kind === "text" ? previous : { kind: "loading" })
     setDirty(false)
+    setSaving(false)
+    setDraft(null)
     setEditMode(false)
     setSaveError(null)
     setDownloadError(null)
@@ -396,10 +409,24 @@ export function FilePreviewSurface({
     if (initialLocation && path === routePath) api.revealPosition(initialLocation)
   }, [initialLocation, path, routePath])
 
-  const handleEditorChange = React.useCallback(
-    (value: string) => setDirty(value !== editorInitialContentRef.current),
-    [],
-  )
+  const handleEditorChange = React.useCallback((value: string) => {
+    if (markdownFile) setDraft(value)
+    setDirty(value !== editorInitialContentRef.current)
+  }, [markdownFile])
+
+  const showSource = React.useCallback(() => {
+    setView({ key: viewKey, mode: "source" })
+  }, [viewKey])
+
+  const handleSearch = React.useCallback(() => {
+    if (pendingFile || state.kind !== "text") return
+    if (showMarkdown) {
+      showSource()
+      window.requestAnimationFrame(() => editorRef.current?.openSearch())
+    } else {
+      editorRef.current?.openSearch()
+    }
+  }, [pendingFile, showMarkdown, showSource, state.kind])
 
   const handleDownload = React.useCallback(async () => {
     if (pendingFile) return
@@ -431,8 +458,9 @@ export function FilePreviewSurface({
   }, [isScopedPreview, name, pendingFile, readOnlyPreview, sourceUrl, state, token])
 
   const handleSave = React.useCallback(async () => {
-    if (pendingFile || readOnlyPreview || !token || state.kind !== "text" || !editorRef.current || !editMode) return false
+    if (pendingFile || saving || readOnlyPreview || !token || state.kind !== "text" || !editorRef.current || !editMode) return false
     const content = editorRef.current.getValue()
+    const requestId = loadRequestIdRef.current
     setSaving(true)
     setSaveError(null)
     try {
@@ -441,6 +469,7 @@ export function FilePreviewSurface({
         content,
         ifMatch: state.file.sha256,
       })
+      if (requestId !== loadRequestIdRef.current) return false
       setState((current) =>
         current.kind === "text"
           ? {
@@ -460,13 +489,14 @@ export function FilePreviewSurface({
       window.setTimeout(() => setSavedFlash(false), 1500)
       return true
     } catch (err) {
+      if (requestId !== loadRequestIdRef.current) return false
       const message = err instanceof Error ? err.message : String(err)
       setSaveError(message.includes("412") ? t("saveConflict") : message)
       return false
     } finally {
-      setSaving(false)
+      if (requestId === loadRequestIdRef.current) setSaving(false)
     }
-  }, [connectorId, editMode, path, pendingFile, readOnlyPreview, root, state, t, token])
+  }, [connectorId, editMode, path, pendingFile, readOnlyPreview, root, saving, state, t, token])
 
   const handleEmbeddedEditModeChange = React.useCallback(
     (checked: boolean) => {
@@ -477,9 +507,12 @@ export function FilePreviewSurface({
       }
       setSaveError(null)
       setEditMode(checked)
-      if (checked) window.requestAnimationFrame(() => editorRef.current?.focus())
+      if (checked) {
+        showSource()
+        window.requestAnimationFrame(() => editorRef.current?.focus())
+      }
     },
-    [dirty, readOnlyPreview, saving, state.kind, t],
+    [dirty, readOnlyPreview, saving, showSource, state.kind, t],
   )
 
   React.useEffect(() => {
@@ -490,15 +523,15 @@ export function FilePreviewSurface({
         void handleSave()
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
-        if (editorRef.current) {
+        if (state.kind === "text" && !pendingFile) {
           event.preventDefault()
-          editorRef.current.openSearch()
+          handleSearch()
         }
       }
     }
     window.addEventListener("keydown", onKeyDown, true)
     return () => window.removeEventListener("keydown", onKeyDown, true)
-  }, [handleSave, mode])
+  }, [handleSave, handleSearch, mode, pendingFile, state.kind])
 
   React.useEffect(() => {
     if (!dirty) return
@@ -552,7 +585,7 @@ export function FilePreviewSurface({
           )}
         >
           <PreviewBadges state={state} dirty={dirty} saving={saving} savedFlash={savedFlash} saveError={saveError} />
-          <Button variant="ghost" size="icon-sm" type="button" aria-label={t("refresh")} onClick={() => void loadFile()}>
+          <Button variant="ghost" size="icon-sm" type="button" aria-label={t("refresh")} disabled={saving} onClick={() => void loadFile()}>
             <RotateCw className="size-4" />
           </Button>
           {mode === "window" ? (
@@ -561,7 +594,7 @@ export function FilePreviewSurface({
               variant={editMode ? "secondary" : "ghost"}
               size="sm"
               type="button"
-              disabled={state.kind !== "text" || readOnlyPreview}
+              disabled={state.kind !== "text" || readOnlyPreview || saving}
               onClick={() => {
                 if (editMode) {
                   if (dirty) {
@@ -571,6 +604,7 @@ export function FilePreviewSurface({
                   setEditMode(false)
                   return
                 }
+                showSource()
                 setEditMode(true)
                 window.setTimeout(() => editorRef.current?.focus(), 0)
               }}
@@ -585,7 +619,7 @@ export function FilePreviewSurface({
             type="button"
             aria-label={t("search")}
             disabled={state.kind !== "text"}
-            onClick={() => editorRef.current?.openSearch()}
+            onClick={handleSearch}
           >
             <Search className="size-4" />
           </Button>
@@ -685,6 +719,33 @@ export function FilePreviewSurface({
           )}
         </div>
       </header>
+      {state.kind === "text" ? (
+        <div inert={pendingFile || undefined} className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-1.5">
+          {markdownFile ? (
+            <div className="flex items-center gap-1">
+              <Button
+                type="button" size="xs" variant={showMarkdown ? "secondary" : "ghost"}
+                aria-label={t("markdownMode")} aria-pressed={showMarkdown}
+                onClick={() => setView({ key: viewKey, mode: "markdown" })}
+              >
+                {t("markdownMode")}
+              </Button>
+              <Button
+                type="button" size="xs" variant={showMarkdown ? "ghost" : "secondary"}
+                aria-label={t("sourceMode")} aria-pressed={!showMarkdown} onClick={showSource}
+              >
+                {t("sourceMode")}
+              </Button>
+            </div>
+          ) : null}
+          {!showMarkdown ? (
+            <Label htmlFor={wordWrapId} className="cursor-pointer gap-2 text-xs text-muted-foreground">
+              <Switch id={wordWrapId} size="sm" aria-label={t("wordWrap")} checked={wordWrap} onCheckedChange={setWordWrap} />
+              {t("wordWrap")}
+            </Label>
+          ) : null}
+        </div>
+      ) : null}
       {downloadError ? (
         <div className="border-b px-3 py-2 text-xs text-destructive">{downloadError}</div>
       ) : null}
@@ -703,15 +764,21 @@ export function FilePreviewSurface({
           </div>
         ) : null}
         {state.kind === "text" ? (
-          <MonacoCodeView
-            documentKey={state.file.path}
-            fileName={state.file.name || name}
-            content={state.file.content}
-            editable={editMode && !readOnlyPreview && !pendingFile}
-            onReady={handleEditorReady}
-            onChange={handleEditorChange}
-            className="h-full min-h-0 overflow-hidden"
-          />
+          <>
+            <div hidden={showMarkdown} className="h-full min-h-0">
+              <MonacoCodeView
+                documentKey={state.file.path}
+                fileName={state.file.name || name}
+                content={state.file.content}
+                editable={editMode && !readOnlyPreview && !pendingFile && !saving && !showMarkdown}
+                onReady={handleEditorReady}
+                onChange={handleEditorChange}
+                options={wordWrap ? WRAPPED_SOURCE : UNWRAPPED_SOURCE}
+                className="h-full min-h-0 overflow-hidden"
+              />
+            </div>
+            {showMarkdown ? <FilePreviewMarkdown content={draft ?? state.file.content} /> : null}
+          </>
         ) : null}
         {state.kind === "directory" ? (
           <DirectoryPreview
@@ -914,7 +981,7 @@ function canBrowserPreview(mediaType: string, name: string) {
 
 function canTextPreview(mediaType: string, name: string) {
   const type = mediaType.toLowerCase().split(";", 1)[0]?.trim() ?? ""
-  if (type.startsWith("text/")) return true
+  if (type.startsWith("text/") || isMarkdownFile(name)) return true
   if (
     type === "application/json"
     || type === "application/ld+json"

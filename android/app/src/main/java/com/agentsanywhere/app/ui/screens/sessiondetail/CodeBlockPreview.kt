@@ -156,6 +156,7 @@ internal fun SoraFilePreview(
     text: String,
     languageHint: String?,
     darkMode: Boolean,
+    wordWrap: Boolean,
     searchQuery: String,
     searchController: SoraFileSearchController,
     onSearchResult: (SoraFileSearchResult) -> Unit,
@@ -181,6 +182,10 @@ internal fun SoraFilePreview(
                 searchController.attach(this, onSearchResult)
             }
         },
+        onRelease = { editor ->
+            searchController.detach(editor)
+            editor.release()
+        },
         update = { editor ->
             val previous = editor.tag as? SoraFileEditorState
             val languageKey = SoraTextMate.languageKeyFor(languageHint)
@@ -191,7 +196,8 @@ internal fun SoraFilePreview(
             if (previous?.darkMode != darkMode) {
                 editor.colorScheme = SoraTextMate.colorScheme(darkMode)
             }
-            if (previous == null || previous.darkMode != darkMode || previous.backgroundArgb != backgroundArgb) {
+            val appearanceChanged = previous?.darkMode != darkMode || previous.backgroundArgb != backgroundArgb
+            if (appearanceChanged) {
                 editor.configureReadOnlyCodeEditor(
                     darkMode = darkMode,
                     editorBackground = editorBackground,
@@ -199,6 +205,9 @@ internal fun SoraFilePreview(
                     horizontalTouchOnly = false,
                     scalable = true,
                 )
+            }
+            if (appearanceChanged || previous?.wordWrap != wordWrap) {
+                editor.setWordwrap(wordWrap)
             }
             if (textChanged) {
                 editor.setText(text)
@@ -219,6 +228,7 @@ internal fun SoraFilePreview(
                 darkMode = darkMode,
                 languageKey = languageKey,
                 searchQuery = searchQuery,
+                wordWrap = wordWrap,
                 backgroundArgb = backgroundArgb,
             )
         },
@@ -248,6 +258,15 @@ internal class SoraFileSearchController {
         }
         receiver = newReceiver
         receipt = editor.subscribeEvent(PublishSearchResultEvent::class.java, newReceiver)
+    }
+
+    fun detach(editor: CodeEditor) {
+        if (this.editor !== editor) return
+        receipt?.unsubscribe()
+        receipt = null
+        receiver = null
+        onResult = null
+        this.editor = null
     }
 
     fun search(newQuery: String) {
@@ -308,6 +327,7 @@ private data class SoraFileEditorState(
     val darkMode: Boolean,
     val languageKey: String,
     val searchQuery: String,
+    val wordWrap: Boolean,
     val backgroundArgb: Int,
 )
 
@@ -465,7 +485,9 @@ internal object SoraTextMate {
         setTheme(darkMode)
         val themeRegistry = ThemeRegistry.getInstance()
         val theme = themeRegistry.currentThemeModel
-        return TextMateColorScheme(null, theme).apply { setTheme(theme) }
+        // Keep the scheme independent of global theme changes. Sora 0.24 also
+        // requires a registry when detaching the scheme to release the editor.
+        return TextMateColorScheme(ThemeRegistry(), theme)
     }
 
     fun languageFor(languageHint: String?): Language {
