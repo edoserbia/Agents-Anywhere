@@ -3,12 +3,17 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from sqlalchemy import and_, delete, insert, select, update
+from sqlalchemy import and_, delete, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from agent_server.core.models import TimelineItem
+from agent_server.core.timeline import (
+    client_message_hide_key,
+    content_hide_key,
+    optimistic_client_message_id,
+)
 from agent_server.core.utc import utc_now
 from agent_server.infra.db import (
     sessions as sessions_t,
@@ -319,6 +324,12 @@ class SqlTimelineStore:
         sync. The mark is therefore stored in its own column, outside the set the
         runtime write path sets, and survives later updates to the item.
 
+        Alongside the item id this records thread-scoped identity keys
+        (``client-message:`` and ``content:``) for the message. A later snapshot
+        can re-project the same message under a new item id, and an optimistic
+        bubble is deleted before the runtime reports the real item id at all;
+        both cases are caught by those keys instead of the id.
+
         Returns the item as the reader will now see it, or None when the item
         does not exist in this session.
         """
@@ -332,6 +343,14 @@ class SqlTimelineStore:
                     ).where(sessions_t.c.id == session_id)
                 )
             ).first()
+            target_payload = (
+                await conn.execute(
+                    select(timeline_items.c.payload_json).where(
+                        timeline_items.c.session_id == session_id,
+                        timeline_items.c.id == item_id,
+                    )
+                )
+            ).scalar()
             result = await conn.execute(
                 update(timeline_items)
                 .where(
@@ -353,6 +372,18 @@ class SqlTimelineStore:
                     item_id=item_id,
                     hidden=hidden,
                 )
+                for key in _deletion_keys_for_payload(item_id, target_payload):
+                    if key == item_id:
+                        continue
+                    await _write_thread_hide(
+                        conn,
+                        backend=self._backend,
+                        connector_id=thread.connector_id,
+                        runtime=thread.runtime,
+                        external_session_id=thread.external_session_id,
+                        item_id=key,
+                        hidden=hidden,
+                    )
             if hidden:
                 if self._backend == SQLITE_BACKEND:
                     statement = sqlite_insert(timeline_item_hides).values(
@@ -386,33 +417,113 @@ class SqlTimelineStore:
                 )
         return await self.read_one(session_id, item_id)
 
-    async def hidden_content_keys(self, session_id: str) -> set[tuple[str | None, str]]:
-        """Role + content hash of every message the reader deleted.
-
-        Runtime projections are not guaranteed to keep an item id stable: when a
-        full snapshot re-derives an id, the same message returns as a new row and
-        an id-only mark would stop applying. The fingerprint survives that.
-        """
+    async def thread_session_ids(self, session_id: str) -> list[str]:
+        """Every AA session that projects the runtime thread of ``session_id``."""
 
         async with self._engine.connect() as conn:
             rows = (
                 await conn.execute(
-                    select(timeline_items.c.payload_json).where(
+                    select(sessions_t.c.id)
+                    .where(sessions_t.c.id.in_(_thread_session_ids_select(session_id)))
+                    .order_by(sessions_t.c.created_at)
+                )
+            ).all()
+        return [row[0] for row in rows]
+
+    async def matching_item_ids(
+        self,
+        session_id: str,
+        *,
+        item_id: str,
+        client_message_id: str | None = None,
+        role: str | None = None,
+        content_hash: str | None = None,
+    ) -> set[str]:
+        """Rows in one session that are the same message as the deleted one.
+
+        Matching by item id alone misses the optimistic case (the runtime item
+        gets a different id) and a re-projected id. ``clientMessageId`` is the
+        precise bridge; role + content hash covers the remaining historical
+        copies in the same thread.
+        """
+
+        clauses = [timeline_items.c.id == item_id]
+        if client_message_id:
+            clauses.append(
+                timeline_items.c.payload_json.like(
+                    f'%"clientMessageId":"{_like_escape(client_message_id)}"%',
+                    escape="\\",
+                )
+            )
+        if content_hash:
+            clauses.append(
+                timeline_items.c.payload_json.like(
+                    f'%"contentHash":"{_like_escape(content_hash)}"%',
+                    escape="\\",
+                )
+            )
+        async with self._engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    select(timeline_items.c.id, timeline_items.c.payload_json).where(
                         timeline_items.c.session_id == session_id,
+                        or_(*clauses),
+                    )
+                )
+            ).all()
+        matched: set[str] = set()
+        for row_id, payload_json in rows:
+            if row_id == item_id:
+                matched.add(row_id)
+                continue
+            payload = _payload_object(payload_json)
+            if payload is None:
+                continue
+            source = payload.get("source")
+            source = source if isinstance(source, dict) else {}
+            if (
+                client_message_id
+                and source.get("clientMessageId") == client_message_id
+            ):
+                matched.add(row_id)
+                continue
+            if (
+                content_hash
+                and role
+                and payload.get("contentHash") == content_hash
+                and payload.get("role") == role
+            ):
+                matched.add(row_id)
+        return matched
+
+    async def hidden_deletion_keys(self, session_id: str) -> set[str]:
+        """Every thread-scoped key that means "this message was deleted".
+
+        Includes raw item ids, optimistic-client-message keys written by older
+        Server versions (``optimistic-message:``), and the content fingerprints
+        of rows that are already hidden in any session of the same thread. A
+        write path compares an incoming item's
+        :func:`timeline_item_deletion_keys` against this set.
+        """
+
+        keys = await self.hidden_item_ids(session_id)
+        for key in tuple(keys):
+            client_message_id = optimistic_client_message_id(key)
+            if client_message_id:
+                keys.add(client_message_hide_key(client_message_id))
+        async with self._engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    select(timeline_items.c.payload_json).where(
+                        timeline_items.c.session_id.in_(
+                            _thread_session_ids_select(session_id)
+                        ),
                         timeline_items.c.hidden_at.is_not(None),
                     )
                 )
             ).all()
-        keys: set[tuple[str | None, str]] = set()
         for row in rows:
-            try:
-                payload = json.loads(row[0])
-            except (TypeError, ValueError):
-                continue
-            role = payload.get("role")
-            content_hash = payload.get("contentHash")
-            if content_hash:
-                keys.add((role, content_hash))
+            keys.update(_deletion_keys_for_payload(None, row[0]))
         return keys
 
     async def hidden_item_ids(self, session_id: str) -> set[str]:
@@ -462,10 +573,54 @@ def _item_time(item: TimelineItem) -> str | None:
     return max(values) if values else None
 
 
-def _thread_hidden_ids_select(session_id: str):
-    """Item ids hidden for the runtime thread this session belongs to."""
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    identity = (
+
+def _payload_object(payload_json: str | None) -> dict[str, Any] | None:
+    if not payload_json:
+        return None
+    try:
+        value = json.loads(payload_json)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _deletion_keys_for_payload(
+    item_id: str | None,
+    payload_json: str | None,
+) -> set[str]:
+    """Identity keys for a stored row or an optimistic tombstone id."""
+
+    keys: set[str] = set()
+    if item_id:
+        keys.add(item_id)
+    client_message_id = (
+        optimistic_client_message_id(item_id) if item_id else None
+    )
+    payload = _payload_object(payload_json)
+    if payload is not None:
+        source = payload.get("source")
+        source = source if isinstance(source, dict) else {}
+        stored_client_message_id = source.get("clientMessageId")
+        if isinstance(stored_client_message_id, str) and stored_client_message_id:
+            client_message_id = stored_client_message_id
+        role = payload.get("role")
+        content_hash = payload.get("contentHash")
+        created_at = payload.get("createdAt")
+        if isinstance(role, str) and isinstance(content_hash, str) and content_hash:
+            if isinstance(created_at, str) and created_at:
+                keys.add(content_hide_key(role, content_hash, created_at))
+            if role != "user":
+                keys.add(content_hide_key(role, content_hash))
+    if client_message_id:
+        keys.add(client_message_hide_key(client_message_id))
+    return keys
+
+
+def _thread_identity_subquery(session_id: str):
+    return (
         select(
             sessions_t.c.connector_id.label("connector_id"),
             sessions_t.c.runtime.label("runtime"),
@@ -474,6 +629,30 @@ def _thread_hidden_ids_select(session_id: str):
         .where(sessions_t.c.id == session_id)
         .subquery()
     )
+
+
+def _thread_session_ids_select(session_id: str):
+    identity = _thread_identity_subquery(session_id)
+    return (
+        select(sessions_t.c.id)
+        .select_from(
+            sessions_t.join(
+                identity,
+                and_(
+                    sessions_t.c.connector_id == identity.c.connector_id,
+                    sessions_t.c.runtime == identity.c.runtime,
+                    sessions_t.c.external_session_id
+                    == identity.c.external_session_id,
+                ),
+            )
+        )
+    )
+
+
+def _thread_hidden_ids_select(session_id: str):
+    """Item ids hidden for the runtime thread this session belongs to."""
+
+    identity = _thread_identity_subquery(session_id)
     return (
         select(timeline_thread_hides.c.item_id)
         .select_from(

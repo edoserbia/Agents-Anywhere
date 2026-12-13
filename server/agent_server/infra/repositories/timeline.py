@@ -15,6 +15,8 @@ from agent_server.core.timeline import (
     TimelineItemWriteResult,
     latest_timeline_items_by_id,
     next_timeline_item_revision,
+    optimistic_client_message_id,
+    timeline_item_deletion_keys,
     timeline_item_from_runtime_input,
     timeline_item_from_snapshot,
     timeline_item_state_is_unchanged,
@@ -120,8 +122,7 @@ class TimelineRepositoryMixin:
             item.id: item for item in sorted(items, key=lambda value: value.updatedSeq)
         }
         async with self._timeline_lock(session_id):
-            hidden_ids = await self.timeline.hidden_item_ids(session_id)
-            hidden_keys = await self.timeline.hidden_content_keys(session_id)
+            hidden_keys = await self.timeline.hidden_deletion_keys(session_id)
             current_items = await self.timeline.read_many(
                 session_id,
                 set(incoming_by_id),
@@ -144,11 +145,7 @@ class TimelineRepositoryMixin:
                 persistable_items = [
                     item
                     for item in incoming_by_id.values()
-                    if not (
-                        item.role != "user"
-                        and (item.role, item.contentHash) in hidden_keys
-                    )
-                    if item.id not in hidden_ids
+                    if not (timeline_item_deletion_keys(item) & hidden_keys)
                     if item.updatedSeq > timeline_reset_seq
                     and (
                         (existing := current_by_id.get(item.id)) is None
@@ -216,7 +213,7 @@ class TimelineRepositoryMixin:
 
         incoming_by_id = latest_timeline_items_by_id(items)
         async with self._timeline_lock(session_id):
-            hidden_ids = await self.timeline.hidden_item_ids(session_id)
+            hidden_keys = await self.timeline.hidden_deletion_keys(session_id)
             current_items = await self.timeline.read_many(
                 session_id,
                 set(incoming_by_id),
@@ -225,7 +222,7 @@ class TimelineRepositoryMixin:
             changed_inputs = [
                 item
                 for item_id, item in incoming_by_id.items()
-                if item_id not in hidden_ids
+                if not (timeline_item_deletion_keys(item) & hidden_keys)
                 if (existing := current_by_id.get(item_id)) is None
                 or not timeline_item_state_is_unchanged(existing, item)
             ]
@@ -288,8 +285,7 @@ class TimelineRepositoryMixin:
 
         incoming_by_id = latest_timeline_items_by_id(items)
         async with self._timeline_lock(session_id):
-            hidden_ids = await self.timeline.hidden_item_ids(session_id)
-            hidden_keys = await self.timeline.hidden_content_keys(session_id)
+            hidden_keys = await self.timeline.hidden_deletion_keys(session_id)
             current_items = await self.timeline.read(session_id)
             current_by_id = {item.id: item for item in current_items}
             if timeline_snapshot_is_unchanged(current_by_id, incoming_by_id):
@@ -309,7 +305,7 @@ class TimelineRepositoryMixin:
             reusable = {
                 (item.role, item.contentHash): item
                 for item in current_items
-                if item.id not in hidden_ids
+                if item.id not in hidden_keys
                 and item.role in ("assistant", "system")
                 and item.contentHash
             }
@@ -341,11 +337,7 @@ class TimelineRepositoryMixin:
                 normalized = [
                     item
                     for item in normalized
-                    if item.id not in hidden_ids
-                    and not (
-                        item.role != "user"
-                        and (item.role, item.contentHash) in hidden_keys
-                    )
+                    if not (timeline_item_deletion_keys(item) & hidden_keys)
                     and not (
                         item.role in ("assistant", "system")
                         and (item.role, item.contentHash) in reusable
@@ -397,18 +389,8 @@ class TimelineRepositoryMixin:
         async with self._timeline_lock(session_id):
             now = utc_now()
             existing = await self.timeline.read_one(session_id, item.id)
-            hidden_keys = await self.timeline.hidden_content_keys(session_id)
-            if item.role != "user" and (item.role, item.contentHash) in hidden_keys:
-                return TimelineItemWriteResult(
-                    item=timeline_item_from_runtime_input(
-                        item,
-                        updated_seq=0,
-                        now=now,
-                        order_seq=item.orderSeq,
-                    ),
-                    changed=False,
-                )
-            if item.id in await self.timeline.hidden_item_ids(session_id):
+            hidden_keys = await self.timeline.hidden_deletion_keys(session_id)
+            if timeline_item_deletion_keys(item) & hidden_keys:
                 if existing is not None:
                     return TimelineItemWriteResult(item=existing, changed=False)
                 return TimelineItemWriteResult(
@@ -470,25 +452,20 @@ class TimelineRepositoryMixin:
         One message can be stored more than once. A client that retries a send
         the Server did not answer — a gateway timeout is the common case here —
         mints a new ``clientMessageId``, so the retry arrives as a different
-        timeline item with the same role and content hash. Hiding only the item
-        the reader tapped left the copy on screen, which reads as "deleting does
-        nothing". Both copies are therefore hidden together, and the returned id
-        list lets the API tell every open client to drop them.
+        timeline item with the same role and content hash. An optimistic bubble
+        can also be deleted before the runtime reports the real item id, and a
+        full snapshot can re-project an old message under a fresh id. Hiding only
+        the item the reader tapped left the copy on screen, which reads as
+        "deleting does nothing". Every copy in every session of the runtime
+        thread is therefore hidden together, and the returned id list lets the
+        API tell every open client to drop them.
         """
         async with self._timeline_lock(session_id):
-            target = await self.timeline.read_one(session_id, item_id)
-            hidden = await self.timeline.set_hidden(session_id, item_id, hidden=True)
-            removed = [item_id]
-            if target is not None and target.contentHash and target.role:
-                for item in await self.timeline.read(session_id):
-                    if (
-                        item.id != item_id
-                        and item.role == target.role
-                        and item.contentHash == target.contentHash
-                    ):
-                        await self.timeline.set_hidden(session_id, item.id, hidden=True)
-                        removed.append(item.id)
-            return hidden, tuple(removed)
+            return await self._set_timeline_item_hidden(
+                session_id=session_id,
+                item_id=item_id,
+                hidden=True,
+            )
 
     async def unhide_timeline_item(
         self,
@@ -497,8 +474,56 @@ class TimelineRepositoryMixin:
         item_id: str,
     ) -> TimelineItem | None:
         """Restore an item the reader previously deleted."""
+
         async with self._timeline_lock(session_id):
-            return await self.timeline.set_hidden(session_id, item_id, hidden=False)
+            target, _ = await self._set_timeline_item_hidden(
+                session_id=session_id,
+                item_id=item_id,
+                hidden=False,
+            )
+            return target
+
+    async def _set_timeline_item_hidden(
+        self,
+        *,
+        session_id: str,
+        item_id: str,
+        hidden: bool,
+    ) -> tuple[TimelineItem | None, tuple[str, ...]]:
+        target = await self.timeline.read_one(session_id, item_id)
+        client_message_id = (
+            target.source.clientMessageId if target is not None else None
+        ) or optimistic_client_message_id(item_id)
+        role = target.role if target is not None else None
+        content_hash = target.contentHash if target is not None else None
+        session_ids = await self.timeline.thread_session_ids(session_id)
+        if session_id not in session_ids:
+            session_ids.append(session_id)
+        pairs: set[tuple[str, str]] = {(session_id, item_id)}
+        for candidate_session in session_ids:
+            pairs.update(
+                (candidate_session, matched_id)
+                for matched_id in await self.timeline.matching_item_ids(
+                    candidate_session,
+                    item_id=item_id,
+                    client_message_id=client_message_id,
+                    role=role,
+                    content_hash=content_hash,
+                )
+            )
+        removed: list[str] = []
+        for candidate_session, matched_id in sorted(pairs):
+            await self.timeline.set_hidden(
+                candidate_session,
+                matched_id,
+                hidden=hidden,
+            )
+            if matched_id not in removed:
+                removed.append(matched_id)
+        return (
+            await self.timeline.read_one(session_id, item_id),
+            tuple(removed),
+        )
 
     async def list_timeline_since(
         self,

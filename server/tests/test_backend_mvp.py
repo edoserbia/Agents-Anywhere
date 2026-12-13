@@ -12771,3 +12771,199 @@ def test_a_deleted_message_stays_deleted_when_the_runtime_reissues_a_new_id(tmp_
         )
         wait_for_item_update(client, session_id, headers, 0)
     assert visible_ids() == set()
+
+
+def test_deleting_an_optimistic_message_hides_the_runtime_item_and_reprojections(
+    tmp_path,
+):
+    """Deleting a pending bubble must survive the runtime's real item id.
+
+    The reader deletes an optimistic item before the runtime has projected the
+    message. The Server only knows ``optimistic-message:<clientMessageId>``, so
+    an id-only tombstone never matched the later ``codex_item_…`` row (or a
+    re-projected copy of it) and the text came back after switching sessions.
+    """
+    client = make_client(tmp_path)
+    connector_id, access_token, session_id, headers = create_connector_and_session(
+        client
+    )
+    meta = client.get(f"/sessions/{session_id}/meta", headers=headers).json()["session"]
+    thread_id = meta["externalSessionId"]
+
+    sibling_response = client.post(
+        "/sessions",
+        headers=headers,
+        json={
+            "connectorId": connector_id,
+            "projectId": meta.get("projectId"),
+            "runtime": "codex",
+            "externalSessionId": thread_id,
+            "title": "Same thread, other session",
+            "cwd": "/repo",
+        },
+    )
+    assert sibling_response.status_code == 200, sibling_response.text
+    sibling_id = sibling_response.json()["session"]["id"]
+
+    optimistic_id = "optimistic-message:msg_retry_after_timeout"
+    deleted = client.delete(
+        f"/sessions/{session_id}/timeline/{optimistic_id}", headers=headers
+    )
+    assert deleted.status_code == 200, deleted.text
+
+    def user_item(
+        item_id: str,
+        *,
+        client_message_id: str,
+        content_hash: str = "sha256:optimistic-content",
+        created_at: str = "2026-12-13T20:00:00.000000Z",
+        text: str = "this was deleted before it was sent",
+    ) -> dict[str, Any]:
+        return {
+            "id": item_id,
+            "sessionId": session_id,
+            "turnId": "turn_1",
+            "type": "message",
+            "status": "done",
+            "role": "user",
+            "content": {"text": text, "format": "markdown"},
+            "source": {
+                "runtime": "codex",
+                "sessionId": thread_id,
+                "itemId": f"native_{item_id}",
+                "clientMessageId": client_message_id,
+            },
+            "orderSeq": 1,
+            "revision": 1,
+            "contentHash": content_hash,
+            "createdAt": created_at,
+        }
+
+    def push(target_session: str, payload: dict[str, Any]) -> None:
+        with client.websocket_connect(
+            "/connector/ws", headers={"Authorization": f"Bearer {access_token}"}
+        ) as ws:
+            ws.send_json(
+                {"type": "notification", "method": "timeline.itemUpsert",
+                 "params": {"sessionId": target_session, "item": payload}}
+            )
+        wait_for_item_update(client, target_session, headers, 0)
+
+    def visible_ids(target_session: str) -> set[str]:
+        response = client.get(
+            f"/sessions/{target_session}/timeline",
+            headers=headers,
+            params={"mode": "latest", "limit": 50},
+        )
+        assert response.status_code == 200, response.text
+        return {entry["id"] for entry in response.json()["items"]}
+
+    real = user_item("tl_runtime_user_v1", client_message_id="msg_retry_after_timeout")
+    push(session_id, real)
+    assert visible_ids(session_id) == set(), "the real item stays deleted"
+
+    # The same thread opened through another session must not show it either.
+    push(sibling_id, {**real, "sessionId": sibling_id})
+    assert visible_ids(sibling_id) == set()
+
+    # A later snapshot re-projects the message under a fresh id.
+    reprojected = user_item(
+        "tl_runtime_user_v2", client_message_id="msg_retry_after_timeout"
+    )
+    push(session_id, {**reprojected, "revision": 2})
+    assert visible_ids(session_id) == set(), "the re-projected id stays deleted"
+
+    # A genuinely new message with the same text has a different client id and
+    # timestamp, so the deletion fingerprint must not swallow it.
+    legitimate = user_item(
+        "tl_runtime_user_v3",
+        client_message_id="msg_new_send",
+        created_at="2026-12-13T20:05:00.000000Z",
+    )
+    push(session_id, {**legitimate, "orderSeq": 2})
+    assert visible_ids(session_id) == {"tl_runtime_user_v3"}
+
+
+def test_deleting_a_user_message_survives_a_new_projection_in_every_session(tmp_path):
+    """A user message deleted by id must not return under a new id."""
+
+    client = make_client(tmp_path)
+    connector_id, access_token, first_session, headers = create_connector_and_session(
+        client
+    )
+    meta = client.get(f"/sessions/{first_session}/meta", headers=headers).json()[
+        "session"
+    ]
+    thread_id = meta["externalSessionId"]
+
+    sibling_response = client.post(
+        "/sessions",
+        headers=headers,
+        json={
+            "connectorId": connector_id,
+            "projectId": meta.get("projectId"),
+            "runtime": "codex",
+            "externalSessionId": thread_id,
+            "title": "Same thread, other session",
+            "cwd": "/repo",
+        },
+    )
+    assert sibling_response.status_code == 200, sibling_response.text
+    second_session = sibling_response.json()["session"]["id"]
+
+    def item(item_id: str, *, created_at: str = "2026-12-13T21:00:00.000000Z"):
+        return {
+            "id": item_id,
+            "sessionId": first_session,
+            "turnId": "turn_1",
+            "type": "message",
+            "status": "done",
+            "role": "user",
+            "content": {"text": "delete this user message", "format": "markdown"},
+            "source": {
+                "runtime": "codex",
+                "sessionId": thread_id,
+                "itemId": f"native_{item_id}",
+                "clientMessageId": "msg_user_delete",
+            },
+            "orderSeq": 1,
+            "revision": 1,
+            "contentHash": "sha256:user-delete",
+            "createdAt": created_at,
+        }
+
+    def push(target_session: str, payload: dict[str, Any]) -> None:
+        with client.websocket_connect(
+            "/connector/ws", headers={"Authorization": f"Bearer {access_token}"}
+        ) as ws:
+            ws.send_json(
+                {"type": "notification", "method": "timeline.itemUpsert",
+                 "params": {"sessionId": target_session, "item": payload}}
+            )
+        wait_for_item_update(client, target_session, headers, 0)
+
+    def visible_ids(target_session: str) -> set[str]:
+        response = client.get(
+            f"/sessions/{target_session}/timeline",
+            headers=headers,
+            params={"mode": "latest", "limit": 50},
+        )
+        assert response.status_code == 200, response.text
+        return {entry["id"] for entry in response.json()["items"]}
+
+    original = item("tl_user_delete_v1")
+    push(first_session, original)
+    assert visible_ids(first_session) == {"tl_user_delete_v1"}
+
+    deleted = client.delete(
+        f"/sessions/{first_session}/timeline/tl_user_delete_v1", headers=headers
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert visible_ids(first_session) == set()
+
+    # The runtime re-issues the message with a new item id in both sessions.
+    reprojected = item("tl_user_delete_v2")
+    push(first_session, {**reprojected, "revision": 2})
+    push(second_session, {**reprojected, "sessionId": second_session})
+    assert visible_ids(first_session) == set()
+    assert visible_ids(second_session) == set()

@@ -4,6 +4,68 @@ from dataclasses import dataclass
 
 from agent_server.core.models import TimelineItem, TimelineItemIn
 
+# Deleting an optimistic bubble happens before the runtime has projected the
+# message, so the only identity the Server has is the client-generated message
+# id carried by ``optimistic-message:<id>`` and, once the runtime reports it, by
+# ``TimelineSource.clientMessageId``. The same message can also be re-projected
+# under a fresh item id by a later snapshot. Deletions therefore remember more
+# than the item id: a client-message key and a content fingerprint, both scoped
+# to the runtime thread. They live in ``timeline_thread_hides.item_id`` as
+# synthetic keys, so no schema change is needed.
+OPTIMISTIC_ITEM_PREFIX = "optimistic-message:"
+CLIENT_MESSAGE_HIDE_PREFIX = "client-message:"
+CONTENT_HIDE_PREFIX = "content:"
+
+
+def optimistic_client_message_id(item_id: str) -> str | None:
+    """Return the client message id behind an optimistic timeline item id."""
+
+    if not item_id.startswith(OPTIMISTIC_ITEM_PREFIX):
+        return None
+    value = item_id[len(OPTIMISTIC_ITEM_PREFIX) :].strip()
+    return value or None
+
+
+def client_message_hide_key(client_message_id: str) -> str:
+    return f"{CLIENT_MESSAGE_HIDE_PREFIX}{client_message_id}"
+
+
+def content_hide_key(
+    role: str,
+    content_hash: str,
+    created_at: str | None = None,
+) -> str:
+    """Fingerprint one message, optionally pinned to its creation time.
+
+    The pinned key distinguishes a re-projection of the deleted message from a
+    later, legitimately repeated message with identical text. The unpinned key
+    is only used for non-user messages, where the current projection does not
+    preserve a stable timestamp.
+    """
+
+    if created_at:
+        return f"{CONTENT_HIDE_PREFIX}{role}:{content_hash}:{created_at}"
+    return f"{CONTENT_HIDE_PREFIX}{role}:{content_hash}"
+
+
+def timeline_item_deletion_keys(item: TimelineItem | TimelineItemIn) -> set[str]:
+    """Every key that identifies this message for deletion purposes."""
+
+    keys = {item.id}
+    client_message_id = item.source.clientMessageId or optimistic_client_message_id(
+        item.id
+    )
+    if client_message_id:
+        keys.add(client_message_hide_key(client_message_id))
+    if item.role and item.contentHash:
+        if item.createdAt:
+            keys.add(
+                content_hide_key(item.role, item.contentHash, item.createdAt)
+            )
+        if item.role != "user":
+            keys.add(content_hide_key(item.role, item.contentHash))
+    return keys
+
 
 @dataclass(frozen=True, slots=True)
 class TimelineItemWriteResult:
