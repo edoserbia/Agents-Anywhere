@@ -412,15 +412,35 @@ class TimelineRepositoryMixin:
         *,
         session_id: str,
         item_id: str,
-    ) -> TimelineItem | None:
-        """Delete one item from the reader's view of the session.
+    ) -> tuple[TimelineItem | None, tuple[str, ...]]:
+        """Delete one item and every copy of it from the reader's view.
 
         The runtime owns the timeline and has no delete, so this records a local
         mark instead of removing the row: a removed row would be re-inserted by
         the next sync, since the runtime still reports the item.
+
+        One message can be stored more than once. A client that retries a send
+        the Server did not answer — a gateway timeout is the common case here —
+        mints a new ``clientMessageId``, so the retry arrives as a different
+        timeline item with the same role and content hash. Hiding only the item
+        the reader tapped left the copy on screen, which reads as "deleting does
+        nothing". Both copies are therefore hidden together, and the returned id
+        list lets the API tell every open client to drop them.
         """
         async with self._timeline_lock(session_id):
-            return await self.timeline.set_hidden(session_id, item_id, hidden=True)
+            target = await self.timeline.read_one(session_id, item_id)
+            hidden = await self.timeline.set_hidden(session_id, item_id, hidden=True)
+            removed = [item_id]
+            if target is not None and target.contentHash and target.role:
+                for item in await self.timeline.read(session_id):
+                    if (
+                        item.id != item_id
+                        and item.role == target.role
+                        and item.contentHash == target.contentHash
+                    ):
+                        await self.timeline.set_hidden(session_id, item.id, hidden=True)
+                        removed.append(item.id)
+            return hidden, tuple(removed)
 
     async def unhide_timeline_item(
         self,

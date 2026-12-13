@@ -12632,3 +12632,71 @@ def test_a_deleted_item_stays_deleted_in_another_session_of_the_same_thread(tmp_
     push(second_session, {**item, "sessionId": second_session, "revision": 2,
                           "contentHash": "sha256:shared-item-2"})
     assert "tl_shared_thread_item" not in visible_ids(second_session)
+
+
+def test_deleting_one_copy_of_a_message_hides_every_copy(tmp_path):
+    """A retried send stores the same message under a second item id.
+
+    The Server answers a send that later times out, the client retries with a
+    fresh ``clientMessageId``, and the timeline ends up with two items that carry
+    the same role and content hash. Hiding only the tapped id left the copy on
+    screen, which the reader reads as "delete does nothing".
+    """
+    client = make_client(tmp_path)
+    _, access_token, session_id, headers = create_connector_and_session(client)
+
+    def item(item_id: str, client_message_id: str) -> dict[str, Any]:
+        return {
+            "id": item_id,
+            "sessionId": session_id,
+            "turnId": "turn_1",
+            "type": "message",
+            "status": "done",
+            "role": "user",
+            "content": {"text": "same text, sent twice", "format": "markdown"},
+            "source": {
+                "runtime": "codex",
+                "sessionId": "thr_1",
+                "itemId": f"native_{item_id}",
+                "clientMessageId": client_message_id,
+            },
+            "orderSeq": 1,
+            "revision": 1,
+            "contentHash": "sha256:same-content",
+        }
+
+    def push(payload: dict[str, Any]) -> None:
+        with client.websocket_connect(
+            "/connector/ws", headers={"Authorization": f"Bearer {access_token}"}
+        ) as ws:
+            ws.send_json(
+                {"type": "notification", "method": "timeline.itemUpsert",
+                 "params": {"sessionId": session_id, "item": payload}}
+            )
+        wait_for_item_update(client, session_id, headers, 0)
+
+    def visible_ids() -> set[str]:
+        response = client.get(
+            f"/sessions/{session_id}/timeline",
+            headers=headers,
+            params={"mode": "latest", "limit": 50},
+        )
+        assert response.status_code == 200, response.text
+        return {entry["id"] for entry in response.json()["items"]}
+
+    push(item("tl_copy_one", "msg_first"))
+    push({**item("tl_copy_two", "msg_retry"), "orderSeq": 2})
+    assert {"tl_copy_one", "tl_copy_two"} <= visible_ids()
+
+    deleted = client.delete(
+        f"/sessions/{session_id}/timeline/tl_copy_one", headers=headers
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert set(deleted.json()["removedItemIds"]) == {"tl_copy_one", "tl_copy_two"}
+
+    assert visible_ids() == set(), "both copies disappear together"
+
+    # The runtime keeps reporting both copies on the next sync.
+    push({**item("tl_copy_one", "msg_first"), "revision": 2})
+    push({**item("tl_copy_two", "msg_retry"), "orderSeq": 2, "revision": 2})
+    assert visible_ids() == set(), "neither copy comes back"
