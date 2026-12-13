@@ -66,6 +66,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebViewAssetLoader
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
@@ -103,6 +107,7 @@ import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.Text
 import org.commonmark.node.ThematicBreak
 import org.commonmark.parser.Parser
+import org.json.JSONObject
 
 private const val AnnotationFile = "aa-file"
 private const val AnnotationUrl = "aa-url"
@@ -129,8 +134,9 @@ internal fun AgentMarkdownText(
     webLinksOnly: Boolean = false,
 ) {
     val uriHandler = LocalUriHandler.current
-    val document = remember(text) {
-        markdownParser.parse(normalizeMarkdownTables(text.ifBlank { "_(no content)_" })) as Document
+    val markdown = remember(text) { extractMarkdownMath(text) }
+    val document = remember(markdown) {
+        markdownParser.parse(normalizeMarkdownTables(markdown.source.ifBlank { "_(no content)_" })) as Document
     }
     val styles = markdownStyles(darkMode, compact)
     val openUrl: (String) -> Unit = { url ->
@@ -151,6 +157,7 @@ internal fun AgentMarkdownText(
             styles = styles,
             onOpenFile = onOpenFile,
             onOpenUrl = openUrl,
+            formulas = markdown.formulas,
         )
     }
 }
@@ -162,12 +169,17 @@ private fun MarkdownBlocks(
     styles: MarkdownStyles,
     onOpenFile: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
+    formulas: Map<String, MarkdownMathFormula> = emptyMap(),
 ) {
     nodes.forEach { node ->
         when (node) {
             is Paragraph -> {
                 val standaloneCode = node.children().singleOrNull() as? Code
-                if (standaloneCode != null && standaloneCode.literal.needsWrappingCode()) {
+                val standaloneMath = node.children().singleOrNull() as? Text
+                val formula = standaloneMath?.literal?.let(formulas::get)
+                if (formula?.display == true) {
+                    MarkdownMathWebView(formula, darkMode, Modifier.fillMaxWidth().height(144.dp))
+                } else if (standaloneCode != null && standaloneCode.literal.needsWrappingCode()) {
                     MarkdownWrappingCodeChip(
                         code = standaloneCode.literal,
                         path = parseFileRef(standaloneCode.literal),
@@ -175,10 +187,10 @@ private fun MarkdownBlocks(
                         onOpenFile = onOpenFile,
                     )
                 } else {
-                    MarkdownInlineText(node.children(), styles.body, styles, onOpenFile, onOpenUrl)
+                    MarkdownInlineText(node.children(), styles.body, styles, onOpenFile, onOpenUrl, formulas)
                 }
             }
-            is Heading -> MarkdownInlineText(node.children(), styles.heading(node.level), styles, onOpenFile, onOpenUrl)
+            is Heading -> MarkdownInlineText(node.children(), styles.heading(node.level), styles, onOpenFile, onOpenUrl, formulas)
             is FencedCodeBlock -> MarkdownCodePanel(
                 label = node.info.trim().substringBefore(' ').ifBlank { "code" },
                 code = node.literal.removeSuffix("\n"),
@@ -191,20 +203,20 @@ private fun MarkdownBlocks(
                 darkMode = darkMode,
                 styles = styles,
             )
-            is BulletList -> MarkdownList(node.children(), null, darkMode, styles, onOpenFile, onOpenUrl)
-            is OrderedList -> MarkdownList(node.children(), node.startNumber, darkMode, styles, onOpenFile, onOpenUrl)
-            is BlockQuote -> MarkdownQuote(node.children(), darkMode, styles, onOpenFile, onOpenUrl)
-            is TableBlock -> MarkdownTable(node, darkMode, styles, onOpenFile, onOpenUrl)
+            is BulletList -> MarkdownList(node.children(), null, darkMode, styles, onOpenFile, onOpenUrl, formulas)
+            is OrderedList -> MarkdownList(node.children(), node.startNumber, darkMode, styles, onOpenFile, onOpenUrl, formulas)
+            is BlockQuote -> MarkdownQuote(node.children(), darkMode, styles, onOpenFile, onOpenUrl, formulas)
+            is TableBlock -> MarkdownTable(node, darkMode, styles, onOpenFile, onOpenUrl, formulas)
             is ThematicBreak -> Box(
                 Modifier
                     .fillMaxWidth()
                     .height(1.dp)
                     .background(styles.border),
             )
-            is HtmlBlock -> MarkdownInlineText(listOf(Text(node.literal)), styles.body, styles, onOpenFile, onOpenUrl)
+            is HtmlBlock -> MarkdownInlineText(listOf(Text(node.literal)), styles.body, styles, onOpenFile, onOpenUrl, formulas)
             else -> {
                 val children = node.children()
-                if (children.isNotEmpty()) MarkdownBlocks(children, darkMode, styles, onOpenFile, onOpenUrl)
+                if (children.isNotEmpty()) MarkdownBlocks(children, darkMode, styles, onOpenFile, onOpenUrl, formulas)
             }
         }
     }
@@ -218,6 +230,7 @@ private fun MarkdownList(
     styles: MarkdownStyles,
     onOpenFile: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
+    formulas: Map<String, MarkdownMathFormula>,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         items.filterIsInstance<ListItem>().forEachIndexed { index, item ->
@@ -246,6 +259,7 @@ private fun MarkdownList(
                         styles = styles,
                         onOpenFile = onOpenFile,
                         onOpenUrl = onOpenUrl,
+                        formulas = formulas,
                     )
                 }
             }
@@ -260,6 +274,7 @@ private fun MarkdownQuote(
     styles: MarkdownStyles,
     onOpenFile: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
+    formulas: Map<String, MarkdownMathFormula>,
 ) {
     Row(
         modifier = Modifier.height(IntrinsicSize.Min),
@@ -275,7 +290,7 @@ private fun MarkdownQuote(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            MarkdownBlocks(nodes, darkMode, styles.copy(bodyColor = styles.muted), onOpenFile, onOpenUrl)
+            MarkdownBlocks(nodes, darkMode, styles.copy(bodyColor = styles.muted), onOpenFile, onOpenUrl, formulas)
         }
     }
 }
@@ -287,6 +302,7 @@ private fun MarkdownTable(
     styles: MarkdownStyles,
     onOpenFile: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
+    formulas: Map<String, MarkdownMathFormula>,
 ) {
     Column(
         modifier = Modifier
@@ -314,6 +330,7 @@ private fun MarkdownTable(
                             styles = styles.copy(bodyColor = cellStyle.color),
                             onOpenFile = onOpenFile,
                             onOpenUrl = onOpenUrl,
+                            formulas = formulas,
                         )
                     }
                 }
@@ -329,11 +346,12 @@ private fun MarkdownInlineText(
     styles: MarkdownStyles,
     onOpenFile: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
+    formulas: Map<String, MarkdownMathFormula> = emptyMap(),
 ) {
     val density = LocalDensity.current
     val textMeasurer = rememberTextMeasurer()
-    val inline = remember(nodes, styles, density, textMeasurer, onOpenFile) {
-        buildMarkdownInline(nodes, styles, textMeasurer, density, onOpenFile)
+    val inline = remember(nodes, styles, density, textMeasurer, onOpenFile, formulas) {
+        buildMarkdownInline(nodes, styles, textMeasurer, density, onOpenFile, formulas)
     }
     var layoutResult by remember(inline.text) { mutableStateOf<TextLayoutResult?>(null) }
 
@@ -370,6 +388,7 @@ private fun buildMarkdownInline(
     textMeasurer: androidx.compose.ui.text.TextMeasurer,
     density: Density,
     onOpenFile: (String) -> Unit,
+    formulas: Map<String, MarkdownMathFormula>,
 ): MarkdownInlineRender {
     val inlineContent = mutableMapOf<String, InlineTextContent>()
     var nextInlineId = 0
@@ -377,7 +396,9 @@ private fun buildMarkdownInline(
         fun appendNodes(nodes: List<Node>) {
             nodes.forEach { node ->
                 when (node) {
-                    is Text -> append(node.literal)
+                    is Text -> appendTextWithMath(node.literal, formulas, inlineContent, density, styles) { id ->
+                        appendInlineContent(id)
+                    }
                     is SoftLineBreak -> append(" ")
                     is HardLineBreak -> append("\n")
                     is Code -> {
@@ -438,6 +459,105 @@ private fun buildMarkdownInline(
     }
     return MarkdownInlineRender(text, inlineContent)
 }
+
+private fun AnnotatedString.Builder.appendTextWithMath(
+    value: String,
+    formulas: Map<String, MarkdownMathFormula>,
+    inlineContent: MutableMap<String, InlineTextContent>,
+    density: Density,
+    styles: MarkdownStyles,
+    appendInline: (String) -> Unit,
+) {
+    val tokenPattern = Regex("AAMATH(?:INLINE|BLOCK)\\d+TOKEN")
+    var cursor = 0
+    tokenPattern.findAll(value).forEach { match ->
+        val formula = formulas[match.value] ?: return@forEach
+        append(value.substring(cursor, match.range.first))
+        val id = "math-${match.value}"
+        appendInline(id)
+        val width = with(density) {
+            (formula.source.length * 8).coerceIn(44, 280).dp.toSp()
+        }
+        val height = with(density) { (if (formula.display) 144.dp else 52.dp).toSp() }
+        inlineContent[id] = InlineTextContent(
+            placeholder = Placeholder(width, height, PlaceholderVerticalAlign.Center),
+        ) {
+            MarkdownMathWebView(formula, darkMode = styles.bodyColor.luminance() > 0.5f, Modifier.fillMaxSize())
+        }
+        cursor = match.range.last + 1
+    }
+    append(value.substring(cursor))
+}
+
+@Composable
+private fun MarkdownMathWebView(
+    formula: MarkdownMathFormula,
+    darkMode: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val assetLoader = remember(context) {
+        WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
+            .build()
+    }
+    val html = remember(formula, darkMode) {
+        val color = if (darkMode) "#EDEDEF" else "#242522"
+        val math = JSONObject.quote(formula.source)
+        """
+        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'">
+        <link rel="stylesheet" href="katex/katex.min.css">
+        <style>
+          html,body{margin:0;padding:0;background:transparent;color:$color;overflow:hidden}
+          body{font-size:20px;white-space:nowrap}
+          .katex{color:$color;font-size:1em}
+        </style>
+        <script src="katex/katex.min.js"></script></head>
+        <body><span id="math"></span><script>
+          try{katex.render($math,document.getElementById('math'),{displayMode:${formula.display},throwOnError:false,strict:'ignore'})}
+          catch(e){document.getElementById('math').textContent=$math}
+        </script></body></html>
+        """.trimIndent()
+    }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { viewContext ->
+            WebView(viewContext).apply {
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
+                settings.javaScriptEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = android.view.View.OVER_SCROLL_NEVER
+                webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(
+                        view: WebView,
+                        request: android.webkit.WebResourceRequest,
+                    ) = assetLoader.shouldInterceptRequest(request.url)
+                }
+            }
+        },
+        update = { webView ->
+            if (webView.tag != html) {
+                webView.tag = html
+                webView.loadDataWithBaseURL(
+                    "https://appassets.androidplatform.net/assets/",
+                    html,
+                    "text/html",
+                    "utf-8",
+                    null,
+                )
+            }
+        },
+    )
+}
+
+private fun Color.luminance(): Float =
+    (0.2126f * red + 0.7152f * green + 0.0722f * blue)
 
 private inline fun AnnotatedString.Builder.withSpan(style: SpanStyle, block: AnnotatedString.Builder.() -> Unit) {
     pushStyle(style)
