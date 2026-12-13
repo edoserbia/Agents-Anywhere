@@ -1490,20 +1490,28 @@ async def delete_timeline_item(
     except KeyError:
         raise HTTPException(status_code=404, detail="session not found") from None
     try:
-        item = await db.hide_timeline_item(session_id=session_id, item_id=item_id)
+        item, removed_ids = await db.hide_timeline_item(
+            session_id=session_id, item_id=item_id
+        )
     except KeyError:
         raise HTTPException(status_code=404, detail="timeline item not found") from None
-    # Tell every open client to drop it, so the deletion is consistent across
-    # the desktop, the web console and Android without a reload.
+    # A retried send stores the same message under a second item id, so the
+    # deletion covers every copy; every open client drops all of them, which
+    # keeps the desktop, the web console and Android consistent without a reload.
     await broker.publish(
         session_id,
         {
             "sessionId": session_id,
             "runtime": session.runtime,
-            "removedItemIds": [item_id],
+            "removedItemIds": list(removed_ids),
         },
     )
-    return {"itemId": item_id, "deleted": True, "serverTime": utc_now()}
+    return {
+        "itemId": item_id,
+        "removedItemIds": list(removed_ids),
+        "deleted": True,
+        "serverTime": utc_now(),
+    }
 
 
 @router.post("/{session_id}/runtime/messages", response_model=RpcResponsePayload)
