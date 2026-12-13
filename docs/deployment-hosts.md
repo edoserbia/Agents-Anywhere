@@ -163,6 +163,25 @@ Connector 应直接访问 `closex.cc`。两台 Linux 主机的代理曾导致 TL
   --clean --if-exists`）。
 - 后续重建镜像时应删除该挂载并回到标准流程；重建前先清理旧镜像/构建缓存腾出空间。
 
+## 2026-12-14 2.1.6 部署（删除语义修复 + Web 静态）
+
+2.1.6 仍是 Python 代码更新，没有新迁移、没有新依赖，继续使用只读挂载，没有重建镜像：
+
+- Server 代码已同步到 `/opt/agents-anywhere/server`，备份
+  `/root/backups/aa-server-20261214-015128.tgz`；Compose 备份
+  `docker/docker-compose.postgres.yml.bak-before-2.1.6-20261214-015128`。
+- Compose 的 Web 挂载从 `web-static-2.1.4` 切换到 `web-static-2.1.6`；`server-next` 与
+  `redis-next` 被重新创建，`postgres-next` 未动。`/api/v2/health` 容器内与公网均为
+  `2.1.6`，`alembic_version` 仍为 `v2_46_jupiter`（schema `2.46`）。
+- 生产端到端验证使用一次性 connector，不触碰用户会话：先删除乐观 id，再推送真实 item、
+  同 `clientMessageId` 的新 item、同线程第二个会话、已落库用户消息的新投影，均保持删除；
+  随后推送不同 `clientMessageId` 的同文消息，正常显示。测试 connector 与其会话已删除，
+  线程级墓碑仍为 31 条、隐藏行仍为 7 条。
+- 本机与另一台 Mac（`ssh mac@192.168.124.22`，注意用户名是 `mac` 而不是 `max`）都已
+  安装 Universal DMG 2.1.6 并启动，内置 Connector 均连接 `https://closex.cc`。
+- 更新这两个 Mac 时若从带 `ELECTRON_RUN_AS_NODE=1` 的 shell 启动，Electron 会以 Node
+  模式退出；用 `env -u ELECTRON_RUN_AS_NODE open -a ...` 启动即可。Finder 双击不受影响。
+
 ## 历史主机（不是当前生产目标）
 
 | 地址 | 历史用途 | 注意 |
