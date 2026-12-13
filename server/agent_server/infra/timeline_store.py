@@ -81,6 +81,10 @@ class SqlTimelineStore:
                 delete(timeline_items).where(
                     timeline_items.c.session_id == session_id,
                     timeline_items.c.id.in_(ids[offset : offset + 500]),
+                    # A hidden row carries the reader's deletion. Keeping it lets
+                    # the same content stay deleted when the runtime re-projects
+                    # the message under a new item id.
+                    timeline_items.c.hidden_at.is_(None),
                 )
             )
 
@@ -381,6 +385,35 @@ class SqlTimelineStore:
                     )
                 )
         return await self.read_one(session_id, item_id)
+
+    async def hidden_content_keys(self, session_id: str) -> set[tuple[str | None, str]]:
+        """Role + content hash of every message the reader deleted.
+
+        Runtime projections are not guaranteed to keep an item id stable: when a
+        full snapshot re-derives an id, the same message returns as a new row and
+        an id-only mark would stop applying. The fingerprint survives that.
+        """
+
+        async with self._engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    select(timeline_items.c.payload_json).where(
+                        timeline_items.c.session_id == session_id,
+                        timeline_items.c.hidden_at.is_not(None),
+                    )
+                )
+            ).all()
+        keys: set[tuple[str | None, str]] = set()
+        for row in rows:
+            try:
+                payload = json.loads(row[0])
+            except (TypeError, ValueError):
+                continue
+            role = payload.get("role")
+            content_hash = payload.get("contentHash")
+            if content_hash:
+                keys.add((role, content_hash))
+        return keys
 
     async def hidden_item_ids(self, session_id: str) -> set[str]:
         """Ids the reader has deleted, so a re-sync can avoid resurrecting them."""

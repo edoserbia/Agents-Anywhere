@@ -12700,3 +12700,74 @@ def test_deleting_one_copy_of_a_message_hides_every_copy(tmp_path):
     push({**item("tl_copy_one", "msg_first"), "revision": 2})
     push({**item("tl_copy_two", "msg_retry"), "orderSeq": 2, "revision": 2})
     assert visible_ids() == set(), "neither copy comes back"
+
+
+def test_a_deleted_message_stays_deleted_when_the_runtime_reissues_a_new_id(tmp_path):
+    """Projections may re-derive an item id; the deletion must follow the content.
+
+    A full runtime snapshot that derives a fresh id for the same assistant
+    message used to re-insert it, and the row holding the deletion was deleted by
+    the same replacement. Deleting a non-user message therefore also remembers its
+    role + content hash, so a re-issued copy is dropped instead of re-inserted.
+    """
+    client = make_client(tmp_path)
+    _, access_token, session_id, headers = create_connector_and_session(client)
+
+    def reply(item_id: str, revision: int = 1) -> dict[str, Any]:
+        return {
+            "id": item_id,
+            "sessionId": session_id,
+            "turnId": "turn_1",
+            "type": "message",
+            "status": "failed",
+            "role": "assistant",
+            "content": {"text": "upstream failed", "format": "markdown"},
+            "source": {"runtime": "codex", "sessionId": "thr_1", "itemId": item_id},
+            "orderSeq": 1,
+            "revision": revision,
+            "contentHash": "sha256:failed-answer",
+        }
+
+    def complete_snapshot(items: list[dict[str, Any]]) -> None:
+        response = client.post(
+            "/connector/ingest",
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"notifications": [{
+                "method": "timeline.sync",
+                "params": {"sessionId": session_id, "complete": True, "items": items},
+            }]},
+        )
+        assert response.status_code == 200, response.text
+
+    def visible_ids() -> set[str]:
+        response = client.get(
+            f"/sessions/{session_id}/timeline",
+            headers=headers,
+            params={"mode": "latest", "limit": 50},
+        )
+        assert response.status_code == 200, response.text
+        return {entry["id"] for entry in response.json()["items"]}
+
+    complete_snapshot([reply("tl_failed_v1")])
+    assert visible_ids() == {"tl_failed_v1"}
+
+    deleted = client.delete(
+        f"/sessions/{session_id}/timeline/tl_failed_v1", headers=headers
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert visible_ids() == set()
+
+    # The runtime re-projects the same message under a fresh id.
+    complete_snapshot([reply("tl_failed_v2")])
+    assert visible_ids() == set(), "the re-issued copy stays hidden"
+
+    # And a single-item upsert of another fresh id is dropped as well.
+    with client.websocket_connect(
+        "/connector/ws", headers={"Authorization": f"Bearer {access_token}"}
+    ) as ws:
+        ws.send_json(
+            {"type": "notification", "method": "timeline.itemUpsert",
+             "params": {"sessionId": session_id, "item": reply("tl_failed_v3")}}
+        )
+        wait_for_item_update(client, session_id, headers, 0)
+    assert visible_ids() == set()

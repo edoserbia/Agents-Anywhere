@@ -121,6 +121,7 @@ class TimelineRepositoryMixin:
         }
         async with self._timeline_lock(session_id):
             hidden_ids = await self.timeline.hidden_item_ids(session_id)
+            hidden_keys = await self.timeline.hidden_content_keys(session_id)
             current_items = await self.timeline.read_many(
                 session_id,
                 set(incoming_by_id),
@@ -143,6 +144,10 @@ class TimelineRepositoryMixin:
                 persistable_items = [
                     item
                     for item in incoming_by_id.values()
+                    if not (
+                        item.role != "user"
+                        and (item.role, item.contentHash) in hidden_keys
+                    )
                     if item.id not in hidden_ids
                     if item.updatedSeq > timeline_reset_seq
                     and (
@@ -284,6 +289,7 @@ class TimelineRepositoryMixin:
         incoming_by_id = latest_timeline_items_by_id(items)
         async with self._timeline_lock(session_id):
             hidden_ids = await self.timeline.hidden_item_ids(session_id)
+            hidden_keys = await self.timeline.hidden_content_keys(session_id)
             current_items = await self.timeline.read(session_id)
             current_by_id = {item.id: item for item in current_items}
             if timeline_snapshot_is_unchanged(current_by_id, incoming_by_id):
@@ -297,6 +303,16 @@ class TimelineRepositoryMixin:
                 )
 
             now = utc_now()
+            # A projection that re-derives ids would otherwise insert the same
+            # assistant/system message again for every snapshot. Reuse the row
+            # that is already visible instead of storing a second copy.
+            reusable = {
+                (item.role, item.contentHash): item
+                for item in current_items
+                if item.id not in hidden_ids
+                and item.role in ("assistant", "system")
+                and item.contentHash
+            }
             async with self._engine.begin() as conn:
                 await update_source_observed_at(
                     conn,
@@ -322,7 +338,20 @@ class TimelineRepositoryMixin:
                     )
                     for item in incoming_by_id.values()
                 ]
-                normalized = [item for item in normalized if item.id not in hidden_ids]
+                normalized = [
+                    item
+                    for item in normalized
+                    if item.id not in hidden_ids
+                    and not (
+                        item.role != "user"
+                        and (item.role, item.contentHash) in hidden_keys
+                    )
+                    and not (
+                        item.role in ("assistant", "system")
+                        and (item.role, item.contentHash) in reusable
+                        and reusable[(item.role, item.contentHash)].id != item.id
+                    )
+                ]
                 # ``timeline_item_from_snapshot`` returns the stored row itself
                 # for unchanged items, so only rebuilt rows need a write.
                 # Rewriting the whole session (delete-all + insert-all) turned
@@ -336,10 +365,18 @@ class TimelineRepositoryMixin:
                         if current_by_id.get(item.id) is not item
                     ],
                 )
+                # Rows reused for a coalesced copy must survive: their content is
+                # kept under the old id while the re-derived id is dropped.
+                reused_ids = {
+                    reusable[(item.role, item.contentHash)].id
+                    for item in normalized
+                    if item.role in ("assistant", "system")
+                    and (item.role, item.contentHash) in reusable
+                }
                 await self.timeline.delete_items(
                     conn,
                     session_id,
-                    set(current_by_id) - set(incoming_by_id),
+                    set(current_by_id) - set(incoming_by_id) - reused_ids,
                 )
         return TimelineBatchWriteResult(
             items=tuple(normalized),
@@ -360,6 +397,17 @@ class TimelineRepositoryMixin:
         async with self._timeline_lock(session_id):
             now = utc_now()
             existing = await self.timeline.read_one(session_id, item.id)
+            hidden_keys = await self.timeline.hidden_content_keys(session_id)
+            if item.role != "user" and (item.role, item.contentHash) in hidden_keys:
+                return TimelineItemWriteResult(
+                    item=timeline_item_from_runtime_input(
+                        item,
+                        updated_seq=0,
+                        now=now,
+                        order_seq=item.orderSeq,
+                    ),
+                    changed=False,
+                )
             if item.id in await self.timeline.hidden_item_ids(session_id):
                 if existing is not None:
                     return TimelineItemWriteResult(item=existing, changed=False)
