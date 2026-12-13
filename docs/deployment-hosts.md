@@ -181,6 +181,10 @@ Connector 应直接访问 `closex.cc`。两台 Linux 主机的代理曾导致 TL
   安装 Universal DMG 2.1.6 并启动，内置 Connector 均连接 `https://closex.cc`。
 - 更新这两个 Mac 时若从带 `ELECTRON_RUN_AS_NODE=1` 的 shell 启动，Electron 会以 Node
   模式退出；用 `env -u ELECTRON_RUN_AS_NODE open -a ...` 启动即可。Finder 双击不受影响。
+- 下载目录已上线 2.1.6：DMG `639352993` 字节 / `aa023772…`，Connector `749883` 字节 /
+  `6bf24c79…`，APK `41911302` 字节 / `0c343bf1…`。公网完整下载三个产物的 SHA256 与本地
+  一致；`/download/` 页面、`CHANGELOG.md`、`SHA256SUMS.txt` 原子替换完成。DMG 上传受
+  链路限制耗时较长，分片上传后在服务器拼接并核对 SHA256，未使用不完整文件替换正式文件。
 
 ## 历史主机（不是当前生产目标）
 
