@@ -185,6 +185,9 @@ Connector 应直接访问 `closex.cc`。两台 Linux 主机的代理曾导致 TL
   `6bf24c79…`，APK `41911302` 字节 / `0c343bf1…`。公网完整下载三个产物的 SHA256 与本地
   一致；`/download/` 页面、`CHANGELOG.md`、`SHA256SUMS.txt` 原子替换完成。DMG 上传受
   链路限制耗时较长，分片上传后在服务器拼接并核对 SHA256，未使用不完整文件替换正式文件。
+- 旧乐观删除回填：按 `optimistic-message:` 墓碑的 clientMessageId 精确匹配同线程用户消息，
+  隐藏 7 行并写入 7 条 `client-message:` 线程键。回填后线程墓碑 31 → 45，隐藏行
+  7 → 14；未匹配到的不做处理。
 
 ## 历史主机（不是当前生产目标）
 
