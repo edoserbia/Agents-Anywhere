@@ -12,7 +12,6 @@ import asyncio
 import inspect
 
 import pytest
-
 from agent_server.core.models import SessionView
 from agent_server.services.session_run import (
     SessionRunConflictError,
@@ -129,3 +128,30 @@ def test_a_busy_session_queues_even_when_the_live_read_says_idle() -> None:
     source = inspect.getsource(SessionRunService.send_message)
     assert 'session_busy = session.status not in {"idle", "error"}' in source
     assert "if session_busy or runtime_status not in" in source
+
+
+def test_a_timed_out_send_releases_the_active_run_and_marks_an_error() -> None:
+    """A failed send must not leave a phantom run or a busy `waiting` status."""
+
+    class Store:
+        def __init__(self) -> None:
+            self.cleared: list[str] = []
+            self.statuses: list[tuple[str, str]] = []
+
+        async def clear_active_run(self, session_id: str) -> None:
+            self.cleared.append(session_id)
+
+        async def set_session_status(self, session_id: str, status: str) -> None:
+            self.statuses.append((session_id, status))
+
+    async def run() -> None:
+        store = Store()
+        service = SessionRunService(store=store, manager=_TimingOutManager(), device_runtimes=None)
+        await service._fail_active_send("sess_1")
+        assert store.cleared == ["sess_1"]
+        assert store.statuses == [("sess_1", "error")]
+
+    asyncio.run(run())
+    source = inspect.getsource(SessionRunService.send_message)
+    assert "except asyncio.TimeoutError" in source
+    assert "_fail_active_send(session_id)" in source

@@ -197,3 +197,20 @@ Connector 应直接访问 `closex.cc`。两台 Linux 主机的代理曾导致 TL
 | `124.220.147.199` | 更早的主机；历史别名 `aa-server` | 数据、服务存续状态需另行核实，不能直接宣称可无损回滚 |
 
 2026-11-15 已切换域名并继续写入新主机。任何切回旧主机的操作都必须先同步新产生的数据；不能直接回滚旧数据库而丢失新会话。
+
+## 2026-12-14 2.1.7 部署（Codex 恢复卡死 + 会话扫描降载）
+
+2.1.7 仍是 Python 代码更新，没有新迁移、没有新依赖：
+
+- `server/agent_server/services/session_run.py`：`session.send_message` RPC 预算 180s；
+  超时/异常时清理 `session_active_runs` 并把会话置为 `error`。
+- `server/agent_server/core/version.py` / `server/pyproject.toml`：`2.1.7`。
+- 生产 `server-next` 已重启，`/api/v2/health` 返回 `2.1.7`，`alembic_version` 仍为
+  `v2_46_jupiter`。
+- Web 静态资源已覆盖到 `/opt/agents-anywhere/web-static-2.1.6`（内容为 2.1.7）。
+- `192.168.124.22` 的 Codex CLI 从 0.159.2 升级到 0.177.4；Connector 2.1.7 使用
+  随包 Codex 或版本不低于 SDK 的系统 Codex。失效的 `node_repl` MCP 配置已移除。
+- 两台 Mac 均已安装并启动 2.1.7（本机与 `192.168.124.22`）。
+- 下载页 `https://closex.cc/download/` 已上线 2.1.7：DMG `639353963` 字节 /
+  `d7cb49b8…`，Connector `751569` 字节 / `dcd3d5c4…`，APK `41911302` 字节 /
+  `66d22b79…`。

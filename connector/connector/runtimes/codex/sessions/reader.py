@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import asyncer
@@ -53,6 +56,39 @@ EnsureStarted = Callable[[], Awaitable[None]]
 
 def _session_sync_key(thread_id: str) -> str:
     return f"codex/session-sync/{thread_id}"
+
+
+# Full history sync is a complete snapshot. A thread whose rollout has grown
+# into hundreds of megabytes cannot be re-read and re-sent every inventory pass:
+# projecting it is CPU-bound, and it starves turn-start RPCs and every other
+# Codex session behind it. New turns still stream through the SDK/IPC live path;
+# only the historical catch-up snapshot is skipped.
+MAX_TIMELINE_SYNC_SOURCE_BYTES = 64 * 1024 * 1024
+
+
+@lru_cache(maxsize=2048)
+def _rollout_path(thread_id: str) -> Path | None:
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    root = codex_home / "sessions"
+    try:
+        candidates = list(root.glob(f"**/rollout-*{thread_id}.jsonl"))
+    except OSError:
+        return None
+    return max(candidates, key=lambda path: path.stat().st_size, default=None)
+
+
+def _source_size_bytes(thread_id: str, source: Mapping[str, Any] | None) -> int:
+    if isinstance(source, Mapping):
+        value = source.get("size")
+        if isinstance(value, int) and value >= 0:
+            return value
+    path = _rollout_path(thread_id)
+    if path is None:
+        return 0
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def _utc_now() -> str:
@@ -169,6 +205,8 @@ class CodexSessionReader:
         sync_marker = codex_sessions.thread_sync_marker(thread_ref)
         self._observed_threads[thread_id] = thread_ref
         source = await asyncer.asyncify(source_signature)(thread_ref)
+        source_bytes = _source_size_bytes(thread_id, source)
+        oversized = source_bytes > MAX_TIMELINE_SYNC_SOURCE_BYTES
         native_activity = await asyncer.asyncify(read_native_thread_activity)(
             thread_ref
         )
@@ -216,7 +254,7 @@ class CodexSessionReader:
             "hidden": hidden,
             "session_id": session_id,
         }
-        requires_timeline_sync = changed and not hidden
+        requires_timeline_sync = changed and not hidden and not oversized
         if requires_timeline_sync:
             self._pending_sync_states[session_id] = (sync_key, sync_state)
         else:
@@ -253,6 +291,8 @@ class CodexSessionReader:
                     "changed": changed,
                     "requires_timeline_sync": requires_timeline_sync,
                     "previous_marker": previous_marker,
+                    "oversized": oversized,
+                    "sourceBytes": source_bytes,
                 },
             },
         )

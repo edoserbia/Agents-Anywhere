@@ -17,7 +17,7 @@ class ConnectorConfig:
     heartbeat_seconds: float = 20
     reconnect_seconds: float = 3
     sync_existing_on_connect: bool = True
-    sync_interval_seconds: float = 30
+    sync_interval_seconds: float = 120
     # How often a session that is still running — and therefore has no live
     # stream of its own — is re-read so its timeline keeps advancing. 0 disables
     # the active read and restores the old freeze-until-idle behaviour.
@@ -56,7 +56,7 @@ class ConnectorConfig:
                 "AGENT_CONNECTOR_SYNC_EXISTING",
                 True,
             ),
-            sync_interval_seconds=float(os.environ.get("AGENT_CONNECTOR_SYNC_INTERVAL_SECONDS", "30")),
+            sync_interval_seconds=float(os.environ.get("AGENT_CONNECTOR_SYNC_INTERVAL_SECONDS", "120")),
             active_session_sync_interval_seconds=float(
                 os.environ.get("AGENT_CONNECTOR_ACTIVE_SYNC_INTERVAL_SECONDS", "120")
             ),
@@ -78,7 +78,7 @@ class ConnectorConfig:
             heartbeat_seconds=float(data.get("heartbeatSeconds", 20)),
             reconnect_seconds=float(data.get("reconnectSeconds", 3)),
             sync_existing_on_connect=bool(data.get("syncExistingOnConnect", True)),
-            sync_interval_seconds=float(data.get("syncIntervalSeconds", 30)),
+            sync_interval_seconds=float(data.get("syncIntervalSeconds", 120)),
             active_session_sync_interval_seconds=float(
                 data.get("activeSessionSyncIntervalSeconds", 120)
             ),

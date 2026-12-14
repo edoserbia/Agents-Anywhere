@@ -7,6 +7,8 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Literal
 
@@ -17,6 +19,33 @@ CodexRuntimeBinaryMode = Literal["prefer_system", "sdk_bundled"]
 CodexRuntimeBinarySource = Literal["configured", "system", "sdk_bundled"]
 
 LOGIN_SHELL_PATH_MARKER = "__AGENTS_ANYWHERE_PATH__"
+_VERSION_PATTERN = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+@lru_cache(maxsize=1)
+def _sdk_codex_version() -> tuple[int, int, int] | None:
+    """The Codex version the installed Python SDK was built against.
+
+    The SDK speaks a versioned app-server protocol. An older system CLI can
+    still print a valid `codex-cli X.Y.Z`, so a format-only check accepted it
+    and then `thread/resume` hung forever in the old server.
+    """
+
+    try:
+        raw = version("openai-codex")
+    except PackageNotFoundError:
+        return None
+    match = _VERSION_PATTERN.search(raw)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def _version_tuple(raw: str) -> tuple[int, int, int] | None:
+    match = _VERSION_PATTERN.search(raw)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,13 +223,18 @@ def codex_version_error(candidate: str, environment: Mapping[str, str]) -> str |
         return str(exc) or exc.__class__.__name__
     if result.returncode != 0:
         return f"exited with code {result.returncode}"
-    if (
-        re.search(
-            r"(?m)^codex(?:-cli)? \d+\.\d+\.\d+(?:[-+][\w.-]+)?\s*$", result.stdout
-        )
-        is None
-    ):
+    match = re.search(
+        r"(?m)^codex(?:-cli)? (\d+\.\d+\.\d+(?:[-+][\w.-]+)?)\s*$", result.stdout
+    )
+    if match is None:
         return "missing or invalid Codex version output"
+    detected = _version_tuple(match.group(1))
+    minimum = _sdk_codex_version()
+    if detected is not None and minimum is not None and detected < minimum:
+        return (
+            f"Codex {'.'.join(map(str, detected))} is older than the "
+            f"SDK's {'.'.join(map(str, minimum))}"
+        )
     return None
 
 

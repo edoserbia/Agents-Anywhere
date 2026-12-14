@@ -47,6 +47,12 @@ LIVE_STREAM_ATTACHMENTS: frozenset[str] = frozenset({"ipc"})
 ACTIVE_SYNC_READ_BACKOFF = 4.0
 ACTIVE_SYNC_MIN_INTERVAL_SECONDS = 30.0
 VALIDATION_ERROR_LOG_LIMIT = 5
+# Recovery reads exist to reconcile deletions for sessions whose inventory
+# marker did not change. Doing all of them in one startup pass turns a machine
+# with a few hundred Codex threads into minutes of app-server reads, and a
+# user's turn start queues behind them. Recover a bounded batch per cycle and
+# let the next cycles finish the rest.
+RECOVERY_SESSIONS_PER_CYCLE = 8
 
 
 def _monotonic() -> float:
@@ -190,11 +196,22 @@ class RuntimeSyncRunner:
                 len(sessions),
                 timeline_sync_count,
             )
+            recovery_budget = RECOVERY_SESSIONS_PER_CYCLE
             for session in sessions:
                 try:
                     recovery_key = (runtime_id, session.session_id)
-                    recover_session = recover and recovery_key not in self._recovered_sessions
+                    sync_meta = session.metadata.get("sync")
+                    oversized = isinstance(sync_meta, dict) and bool(
+                        sync_meta.get("oversized")
+                    )
+                    recover_session = (
+                        recover
+                        and not oversized
+                        and recovery_budget > 0
+                        and recovery_key not in self._recovered_sessions
+                    )
                     if recover_session:
+                        recovery_budget -= 1
                         session = replace(session, metadata={
                             **dict(session.metadata),
                             "sync": {"changed": True, "requires_timeline_sync": True},

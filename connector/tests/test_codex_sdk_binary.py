@@ -5,7 +5,6 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from connector.runtimes.codex.sdk import binary
 
 
@@ -67,13 +66,14 @@ def test_invalid_codex_falls_back_to_sdk(monkeypatch, configured, failure):
 @pytest.mark.parametrize("configured", [False, True])
 def test_valid_codex_is_used(monkeypatch, configured):
     monkeypatch.setattr(binary, "find_executable_on_path", lambda *_: "codex.exe")
+    monkeypatch.setattr(binary, "_sdk_codex_version", lambda: (0, 144, 4))
     monkeypatch.setattr(
         binary.subprocess,
         "run",
         lambda *a, **kw: subprocess.CompletedProcess(
             a[0],
             0,
-            stdout="codex-cli 0.144.4\n",
+            stdout="codex-cli 0.177.4\n",
             stderr="",
         ),
     )
@@ -85,6 +85,29 @@ def test_valid_codex_is_used(monkeypatch, configured):
     )
     assert selection.source == ("configured" if configured else "system")
     assert selection.codex_bin == "codex.exe"
+
+
+def test_codex_older_than_sdk_falls_back_to_bundled(monkeypatch):
+    monkeypatch.setattr(binary, "find_executable_on_path", lambda *_: "codex")
+    monkeypatch.setattr(binary, "_sdk_codex_version", lambda: (0, 177, 4))
+    monkeypatch.setattr(
+        binary.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0],
+            0,
+            stdout="codex-cli 0.159.2\n",
+            stderr="",
+        ),
+    )
+    selection = binary.select_codex_runtime_binary(
+        "prefer_system",
+        {},
+        binary.LoginShellPathResult(None, None),
+    )
+    assert selection.source == "sdk_bundled"
+    assert selection.codex_bin is None
+    assert "older than" in (selection.reason or "")
 
 
 def test_disabled_system_codex_does_not_probe(monkeypatch):
@@ -142,12 +165,12 @@ def test_windows_scripts_use_same_launcher_for_probe_and_sdk(
 ):
     from types import SimpleNamespace
 
-    from openai_codex import CodexConfig
-
     from connector.runtime_protocol import RuntimeConfig
     from connector.runtimes.codex.sdk.client import _sdk_config
+    from openai_codex import CodexConfig
 
     monkeypatch.setattr(binary.sys, "platform", "win32")
+    monkeypatch.setattr(binary, "_sdk_codex_version", lambda: (0, 144, 4))
     directory = tmp_path / "npm user's tools"
     directory.mkdir()
     candidate = directory / ("codex" + suffix)
@@ -163,7 +186,7 @@ def test_windows_scripts_use_same_launcher_for_probe_and_sdk(
         assert command[0] == str(powershell)
         assert kwargs["env"]["PATH"] == str(directory)
         return subprocess.CompletedProcess(
-            command, 0, stdout="codex-cli 0.144.4\n", stderr=""
+            command, 0, stdout="codex-cli 0.177.4\n", stderr=""
         )
 
     monkeypatch.setattr(binary.subprocess, "run", run)
@@ -218,7 +241,7 @@ def test_windows_script_version_failure_falls_back(monkeypatch, suffix):
         binary.subprocess,
         "run",
         lambda command, **kwargs: subprocess.CompletedProcess(
-            command, 7, stdout="codex-cli 0.144.4", stderr=""
+            command, 7, stdout="codex-cli 0.177.4", stderr=""
         ),
     )
     selection = binary.select_codex_runtime_binary(

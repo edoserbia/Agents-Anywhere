@@ -13,7 +13,7 @@ def default_config_payload() -> dict[str, Any]:
         "heartbeatSeconds": 20,
         "reconnectSeconds": 3,
         "syncExistingOnConnect": True,
-        "syncIntervalSeconds": 30,
+        "syncIntervalSeconds": 120,
         "statePath": None,
     }
 
@@ -46,7 +46,7 @@ def config_from_params(params: Any) -> ConnectorConfig:
         heartbeat_seconds=float(params.get("heartbeatSeconds", 20)),
         reconnect_seconds=float(params.get("reconnectSeconds", 3)),
         sync_existing_on_connect=bool(params.get("syncExistingOnConnect", True)),
-        sync_interval_seconds=float(params.get("syncIntervalSeconds", 30)),
+        sync_interval_seconds=float(params.get("syncIntervalSeconds", 120)),
         state_path=(
             params.get("statePath")
             if isinstance(params.get("statePath"), str)

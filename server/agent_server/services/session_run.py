@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -95,6 +97,12 @@ SESSION_SOURCE_ERROR_CODES = {
     "deleted": "session_deleted",
     "missing": "session_missing",
 }
+
+# `session.send_message` is synchronous through the runtime's thread resume.
+# A large Codex history can take a minute to resume before the turn is even
+# accepted; the old 30s connector RPC budget timed out while the turn still
+# started, so the client showed a failure next to a running session.
+SEND_MESSAGE_RPC_TIMEOUT_SECONDS = 180.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +409,14 @@ class SessionRunService:
     ) -> None:
         await self._store.clear_active_run(session_id)
 
+    async def _fail_active_send(self, session_id: str) -> None:
+        """Release the optimistic run when the runtime never answered."""
+
+        with suppress(Exception):
+            await self._store.clear_active_run(session_id)
+        with suppress(Exception):
+            await self._store.set_session_status(session_id, "error")
+
     async def send_message(
         self,
         session_id: str,
@@ -503,6 +519,7 @@ class SessionRunService:
                 session.connectorId,
                 "session.send_message",
                 params,
+                timeout=SEND_MESSAGE_RPC_TIMEOUT_SECONDS,
             )
         except ConnectorOfflineError as exc:
             await self._store.clear_active_run(session_id)
@@ -510,6 +527,18 @@ class SessionRunService:
         except ConnectorRpcError as exc:
             await self._store.clear_active_run(session_id)
             raise SessionRunUpstreamError(exc.message or exc.code) from exc
+        except asyncio.TimeoutError as exc:
+            # The Connector accepted the request but never answered. Leaving the
+            # active run and the runtime-owned `waiting` status behind made the
+            # client show a failed bubble next to a session that looked like it
+            # was still working, and the next send was rejected as busy.
+            await self._fail_active_send(session_id)
+            raise SessionRunTimeoutError(
+                "runtime did not answer session.send_message"
+            ) from exc
+        except Exception:
+            await self._fail_active_send(session_id)
+            raise
         if isinstance(result, dict) and result.get("ok") is False:
             await self._store.clear_active_run(session_id)
             await self._persist_operation_source_state(session, result)
