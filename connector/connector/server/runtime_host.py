@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import time
 import asyncio
 import copy
-from collections.abc import Awaitable, Callable, Mapping
+import time
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any
 
 from connector.logging import logger
@@ -27,8 +27,12 @@ from connector.server.runtime_rpc_payloads import (
     session_notice_payload,
     session_source_observation_payload,
 )
-from connector.server.sync_state import JsonSyncStateStore, RuntimeSyncState, SyncStateStore
 from connector.server.runtime_storage import RuntimeStorageManager
+from connector.server.sync_state import (
+    JsonSyncStateStore,
+    RuntimeSyncState,
+    SyncStateStore,
+)
 
 BackendNotifier = Callable[[str, dict[str, Any]], Awaitable[None]]
 AttachmentDownloader = Callable[[str, str], Awaitable[tuple[bytes, str, str]]]
@@ -46,6 +50,7 @@ class ConnectorRuntimeHost(RuntimeHostClient):
         ingest_notifications: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
         flush_notifications: Callable[[], Awaitable[None]] | None = None,
         *,
+        ingest_snapshot: Callable[..., Awaitable[None]] | None = None,
         defer_payload_projection: bool = False,
     ) -> None:
         self._connector_id = connector_id
@@ -55,6 +60,7 @@ class ConnectorRuntimeHost(RuntimeHostClient):
         self._memory_sync_state: dict[str, Mapping[str, Any]] = {}
         self._ingest_notifications = ingest_notifications
         self._flush_notifications = flush_notifications
+        self._ingest_snapshot = ingest_snapshot
         self._defer_payload_projection = defer_payload_projection
         self._runtime_storage = RuntimeStorageManager(sync_state_store) if isinstance(sync_state_store, JsonSyncStateStore) else None
         self._runtime_kv = None
@@ -103,6 +109,29 @@ class ConnectorRuntimeHost(RuntimeHostClient):
         if self._flush_notifications is None:
             raise RuntimeError("Synchronous notification ingestion is unavailable")
         await self._flush_notifications()
+
+    async def publish_runtime_snapshot(
+        self,
+        runtime: str,
+        session_id: str,
+        meta: dict[str, Any],
+        items: Iterable[dict[str, Any]],
+        *,
+        runtime_id: str | None = None,
+        on_progress: Callable[[int], Awaitable[None]] | None = None,
+        ordered: bool = True,
+    ) -> None:
+        if self._ingest_snapshot is None:
+            raise RuntimeError("Snapshot ingestion is unavailable")
+        await self._ingest_snapshot(
+            runtime,
+            runtime_id or runtime,
+            session_id,
+            meta,
+            items,
+            on_progress=on_progress,
+            ordered=ordered,
+        )
 
     @property
     def connector_id(self) -> str:

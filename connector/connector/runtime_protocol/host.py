@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any
-from connector.core.json_kv import JsonKeyValueStore
 
+from connector.core.json_kv import JsonKeyValueStore
 from connector.runtime_protocol.models import (
     RuntimeAttachmentContent,
     RuntimeCapabilitySet,
@@ -33,6 +33,25 @@ class RuntimeHostClient(ABC):
     ) -> None:
         """Accept order-bearing notifications for upload, without awaiting it."""
         raise NotImplementedError("Runtime notification submission is unavailable")
+
+    async def publish_runtime_snapshot(
+        self,
+        runtime: str,
+        session_id: str,
+        meta: dict[str, Any],
+        items: Iterable[dict[str, Any]],
+        runtime_id: str | None = None,
+        on_progress: Callable[[int], Awaitable[None]] | None = None,
+        ordered: bool = True,
+    ) -> None:
+        """Replace one session's timeline with a complete snapshot.
+
+        A host that only supports the older notification path may translate the
+        snapshot into a ``timeline.sync`` notification. The DSH bridge creates
+        snapshots this way, and the Server's ingest understands both a complete
+        replacement and subsequent pages.
+        """
+        raise NotImplementedError("Snapshot ingestion is unavailable")
 
     async def flush_runtime_notifications(self) -> None:
         """Wait until every published notification has reached the Server.
@@ -166,7 +185,7 @@ class RuntimeHostClient(ABC):
         it.
         """
 
-        return None
+        return
 
     async def attachment_download(
         self,

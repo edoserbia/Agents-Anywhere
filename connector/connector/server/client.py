@@ -91,6 +91,7 @@ class BackendRpcClient:
             # session into a recalibration loop.
             ingest_notifications=self.submit_runtime_notifications,
             flush_notifications=self.flush_runtime_notifications,
+            ingest_snapshot=self.ingest_snapshot,
             defer_payload_projection=True,
         )
         if agent_runtime_providers is None:
@@ -497,6 +498,9 @@ class BackendRpcClient:
 
     async def ingest_notifications(self, notifications: list[dict[str, Any]]) -> None:
         await self._ingest.ingest_notifications(notifications)
+
+    async def ingest_snapshot(self, *args: Any, **kwargs: Any) -> None:
+        await self._ingest.ingest_snapshot(*args, **kwargs)
 
     async def submit_runtime_notifications(
         self, notifications: list[dict[str, Any]]

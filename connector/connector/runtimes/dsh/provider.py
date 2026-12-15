@@ -88,7 +88,7 @@ class DshProvider(RuntimeProvider):
         )
         metadata.update(
             {
-                "protocolVersion": "1.0",
+                "protocolVersion": "2.0",
                 "storageMode": "dsh-native",
                 "sameSessionWriterLimit": 1,
                 "crossProcessWriterExclusion": False,
@@ -186,14 +186,22 @@ class DshProvider(RuntimeProvider):
             normalized["defaultAgentPreset"] = schema_info.defaults["defaultAgentPreset"]
         preset = normalized.get("defaultAgentPreset")
         catalog = (result.metadata or {}).get("agentPresetCatalog")
-        if result.available and preset is not None and isinstance(catalog, dict):
-            if not any(row.get("id") == preset and row.get("enabled") is True for row in catalog.get("presets", []) if isinstance(row, dict)):
-                raise RuntimeInvalidRequestError("所选 DSH 模式已删除或不可用，请重新选择新会话默认模式。")
+        if (
+            result.available
+            and preset is not None
+            and isinstance(catalog, dict)
+            and not any(
+                row.get("id") == preset and row.get("enabled") is True
+                for row in catalog.get("presets", [])
+                if isinstance(row, dict)
+            )
+        ):
+            raise RuntimeInvalidRequestError("所选 DSH 模式已删除或不可用，请重新选择新会话默认模式。")
         self._last_values = normalized
         metadata = dict(result.metadata or {})
         metadata.update(
             {
-                "protocolVersion": "1.0",
+                "protocolVersion": "2.0",
                 "readOnly": not provider_config.dsh_capabilities(metadata.get("runtimeCapabilities"))["startTurn"],
                 "storageMode": "dsh-native",
                 "sameSessionWriterLimit": 1,

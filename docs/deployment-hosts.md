@@ -214,3 +214,33 @@ Connector 应直接访问 `closex.cc`。两台 Linux 主机的代理曾导致 TL
 - 下载页 `https://closex.cc/download/` 已上线 2.1.7：DMG `639353963` 字节 /
   `d7cb49b8…`，Connector `751569` 字节 / `dcd3d5c4…`，APK `41911302` 字节 /
   `66d22b79…`。
+
+## 2026-12-15 2.2.0 部署（DSH NEXT MeshCall 接入 + 全端版本）
+
+DSH NEXT 更新到 DSH 0.3.0-rc.2 后，Bridge 2.2.0 改成本机 MeshCall 协议。旧
+Connector 2.1.7 仍读 `endpoint.json`，DSH Runtime 停在 `starting`。2.2.0 将官方
+v2.2.0 稳定线的 DSH MeshCall 桥接合入当前分支（未合并 `v3.0.0-beta.*` 架构重写），
+并保留本分支的队列、Codex IPC、文件预览与删除语义。
+
+- Server 本次只改版本号与依赖版本声明，没有新增迁移或新的 Server 依赖；Connector
+  新增 `meshcall==0.3.0`，随 Desktop DMG 与 Linux Connector 一起发布。
+- 部署前备份：`/root/backups/aa-server-20261215-084058.tgz` 与
+  `docker/docker-compose.postgres.yml.bak-before-2.2.0-20261215-084058`。Server
+  源码已同步到 `/opt/agents-anywhere/server`，`SERVER_VERSION` 为 `2.2.0`。
+- Web 静态资源已上传到新目录 `/opt/agents-anywhere/web-static-2.2.0`，Compose 的
+  `server-next` 挂载从 `web-static-2.1.6` 切换过去；仅 `server-next` 被重建，
+  `postgres-next` / `redis-next` 未动，镜像仍为 `agents-anywhere-server:release-2.1.0`。
+- 验证：`/api/v2/health` 公网为 `2.2.0`，`/api/v2/health/ready` 为
+  `schemaVersion=2.46`；公网 Web 首页 SHA256 与本地 `web-next/out/index.html`
+  一致；生产库 `conn_mcFSUxwkhrkT8g` 的 DSH Runtime 为 `running`，已同步 315 个
+  DSH 会话。Server 重启后连接器重连时曾出现少量会话锁超时（HTTP 500）并自动重试，
+  随后恢复正常。
+- 本机与下载页均更新到 2.2.0：本机 `/Applications/Agents Anywhere.app` 为
+  2.2.0，内置 Connector 2.2.0；下载页
+  `https://closex.cc/download/` 已上线 DMG `639379530` 字节 /
+  `0e9f6307…`，Connector `777084` 字节 / `bf9d8645…`，APK `41911298` 字节 /
+  `45b9a1fe…`，三者远端 SHA256 与本地一致。
+- 本机产物归档：`release-local/2.2.0/`（DMG、Connector、APK、Web 静态包、
+  发布说明和 `SHA256SUMS.txt`）。
+- 测试：Connector 全量 1443 passed；Server 1059 passed / 18 skipped；Web 455
+  passed；Desktop main 155 passed；Android release 与 macOS Universal 构建成功。

@@ -4,9 +4,15 @@ import asyncio
 import pickle
 import sys
 import tempfile
-from collections.abc import Mapping
-from contextlib import ExitStack, suppress
+import uuid
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
+
+import httpx
+from meshcall import MeshCallError
 
 from connector.logging import logger
 from connector.runtime_protocol.host import RuntimeHostClient
@@ -15,6 +21,13 @@ from connector.runtime_protocol.models import (
     SessionSourceState,
 )
 from connector.runtimes.dsh.bridge.client import BridgeClient
+from connector.runtimes.dsh.bridge.host import (
+    SUBSCRIPTION_UNKNOWN,
+    SnapshotPage,
+    SnapshotRequest,
+    SnapshotResult,
+    SyncBatch,
+)
 from connector.runtimes.dsh.bridge.models import (
     capability_set,
     model_catalog,
@@ -24,17 +37,22 @@ from connector.runtimes.dsh.bridge.models import (
     timeline_item,
 )
 from connector.runtimes.dsh.bridge.models import notice as session_notice
+from connector.server.errors import ConnectorNetworkError
+from connector.server.ingest import ConnectorIngestRejectedError
 
-# How long readiness may wait for the initial inventory before serving anyway.
-# Long enough for a large history to ingest, short enough that a bridge which
-# never sends the completion event cannot leave the runtime unusable.
-DEFAULT_INVENTORY_GRACE_SECONDS = 90.0
+# Consecutive subscription failures back off up to this long between attempts.
+MAX_RETRY_DELAY_SECONDS = 30.0
+# How long an ingest call waits for its subscription's "subscribed" item.
+SUBSCRIBE_CONFIRM_TIMEOUT_SECONDS = 30.0
+# A streaming reply rewrites its draft items many times a second. Once two
+# batches in a row carry only still-running items, each such batch is posted at
+# once but acknowledged no sooner than this after its post started; the plugin
+# merges the chunks that arrive meanwhile into its next batch. A single draft
+# batch between other work (another session's baseline, say) is not held.
+STREAMING_POST_INTERVAL_SECONDS = 0.25
 
-# Projection versions this Connector can ingest. A v3 Host reads rc.7 tool-role
-# results and PTC sub-dispatches, so a v2 checkpoint is not reused against it:
-# `_checkpoint` rejects the version and the session is recalibrated in full.
-# Each batch must still match the version returned by its own subscription.
-SUPPORTED_PROJECTION_VERSIONS = (2, 3)
+# Called once when the relay task ends for any reason other than close().
+RelayExitHandler = Callable[["SyncRelay", BaseException | None], None]
 
 _DURABLE_NOTIFICATIONS = {
     "timeline.itemUpsert", "session.meta.upsert", "session.state.updated",
@@ -42,20 +60,69 @@ _DURABLE_NOTIFICATIONS = {
     "session.inventory.begin", "session.inventory.complete",
 }
 
+# A session whose complete snapshot the backend refused for good (413, another
+# 4xx, or an HTTP 200 listing the notification as rejected) must not hold back
+# the other sessions. The commit is acknowledged so the feed moves on, but no
+# checkpoint is saved for it, its live history is withheld (it would land on a
+# timeline that never received a baseline) and a fresh capture is requested
+# after a growing delay. Captures the plugin makes before then are acknowledged
+# without uploading. Transient failures keep the resubscribe path.
+QUARANTINE_RETRY_DELAY_SECONDS = 30.0
+QUARANTINE_TOO_LARGE_RETRY_DELAY_SECONDS = 5 * 60.0
+QUARANTINE_MAX_RETRY_DELAY_SECONDS = 30 * 60.0
+_QUARANTINED_HISTORY = {"timeline.itemUpsert", "session.turnEnded"}
 
-# How many received operations may wait for the ordered worker before the feed
-# stops acknowledging. The bridge flushes thirty batches a second and gives a
-# batch sixty seconds; anything the Connector accepts must be processed long
-# before that, so the queue is what turns "the Connector is behind" into
-# backpressure on the peer instead of unbounded memory here.
-DEFAULT_STAGING_LIMIT = 4096
+
+@dataclass
+class _Quarantine:
+    external_session_id: str | None
+    through_seq: Any
+    reason: str  # history_too_large | history_rejected
+    attempts: int = 1
+    # Live history arrived while quarantined; the next capture must be fresh.
+    stale: bool = False
+    # Event loop time from which a capture of this session is uploaded again.
+    retry_at: float = 0.0
+
+    def source_state(self) -> dict[str, Any]:
+        return {"availability": "unavailable", "reason": self.reason,
+                "observedAt": _observed_now(), "observationOrigin": "event"}
+
+
+def _with_event_time(items: Iterator[dict[str, Any]], activity: Any) -> Iterator[dict[str, Any]]:
+    """Date replayed items with their own DSH event time when they carry no time.
+
+    DSH items keep their event time only inside ``source``, so the backend dates an
+    untimed item with the moment it was ingested. For a complete capture that is
+    the sync moment: a first import, or any re-capture, would sort every session
+    by the order this relay happened to walk them instead of by when it was used.
+    An item without an event time falls back to the session's last activity, as
+    the polling path does with the session's ordering time. Items that already
+    carry a time keep it.
+    """
+    fallback = activity if isinstance(activity, str) and activity else None
+    for item in items:
+        source = item.get("source")
+        time = (_event_time(source.get("time")) if isinstance(source, Mapping) else None) or fallback
+        yield item if time is None else {"createdAt": time, "updatedAt": time, **item}
+
+
+def _event_time(value: Any) -> str | None:
+    """Turn a DSH event time (epoch milliseconds) into the backend's ISO form."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or not value > 0:
+        return None
+    try:
+        moment = datetime.fromtimestamp(value / 1000, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _checkpoint(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, Mapping):
         return None
     seq, fingerprint = value.get("throughSeq"), value.get("historyHash")
-    if (value.get("version") != 1 or value.get("projectionVersion") not in SUPPORTED_PROJECTION_VERSIONS
+    if (value.get("version") != 1 or value.get("projectionVersion") not in (2, 3)
         or type(seq) is not int or not -1 <= seq <= 9007199254740991
         or type(value.get("settled")) is not bool or not isinstance(fingerprint, str)
         or len(fingerprint) != 64 or any(c not in "0123456789abcdef" for c in fingerprint)):
@@ -63,30 +130,13 @@ def _checkpoint(value: Any) -> dict[str, Any] | None:
     return {key: value[key] for key in ("version", "projectionVersion", "throughSeq", "historyHash", "settled")}
 
 
-class RelayHealth:
-    """Whether one runtime instance has already been announced as running.
-
-    A relay is replaced whenever the bridge reconnects, but the instance itself
-    keeps serving requests. The supervisor refuses every session operation while
-    an instance is not running, and "running" is only published after a full
-    inventory has been ingested — which can take minutes on a large history.
-    Re-announcing "starting" for every replacement feed would therefore take
-    working sessions offline on each reconnect. The flag is shared by all relays
-    of one instance and cleared only when the bridge actually exits.
-    """
-
-    __slots__ = ("announced",)
-
-    def __init__(self, announced: bool = False) -> None:
-        self.announced = announced
-
-
 class SyncRelay:
     """Reassemble transport pages, then forward existing platform notifications.
 
     No native event parsing or backend-specific persistence protocol lives here.
-    Checkpoint-capable feeds await ingestion for history-bearing notifications.
-    Transport page ACKs alone never advance the Connector's persisted state.
+    The relay opens the plugin's ``sync`` stream, which lives as long as the
+    subscription; the plugin hands each batch over with ``Sync.ingestBatch``,
+    and that call returns only after every operation in it was ingested.
     """
 
     def __init__(
@@ -95,13 +145,37 @@ class SyncRelay:
         host: RuntimeHostClient,
         *,
         retry_delay: float = 1.0,
-        health: RelayHealth | None = None,
-        inventory_grace_seconds: float = DEFAULT_INVENTORY_GRACE_SECONDS,
+        on_exit: RelayExitHandler | None = None,
+        quarantine_retry_delay: float = QUARANTINE_RETRY_DELAY_SECONDS,
+        quarantine_too_large_retry_delay: float = QUARANTINE_TOO_LARGE_RETRY_DELAY_SECONDS,
+        quarantined: dict[str, _Quarantine] | None = None,
+        streaming_post_interval: float = STREAMING_POST_INTERVAL_SECONDS,
     ) -> None:
         self.client, self.host = client, host
-        self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=2)
-        self.stream_id: str | None = None
+        self.registry = client.host.registry
+        self.subscription_id: str | None = None
+        self.projection_version: int | None = None
+        self.expected_batch = 1
+        self.confirmed = asyncio.Event()
+        self.ingest_lock = asyncio.Lock()
+        # MeshCall runs each ingest call on its own task; close() cancels them
+        # so a blocked upload cannot hold the lock during shutdown.
+        self._ingest_tasks: set[asyncio.Task[Any]] = set()
+        self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
         self.retry_delay = retry_delay
+        self.on_exit = on_exit
+        self.failures = 0
+        self.quarantine_retry_delay = quarantine_retry_delay
+        self.quarantine_too_large_retry_delay = quarantine_too_large_retry_delay
+        # Platform session id -> refused capture. The runtime hands the same map
+        # to every relay it builds, so neither a resubscription nor a rebuilt
+        # relay uploads a refused session again before its retry is due.
+        self.quarantined: dict[str, _Quarantine] = {} if quarantined is None else quarantined
+        self.retry_tasks: set[asyncio.Task[None]] = set()
+        self.streaming_post_interval = streaming_post_interval
+        # When the previous post started, if it carried only drafts.
+        self.last_draft_post = float("-inf")
         self.task: asyncio.Task[None] | None = None
         self.snapshot: dict[str, Any] | None = None
         self.file = None
@@ -109,72 +183,62 @@ class SyncRelay:
         self.items: list[dict[str, Any]] = []
         self.item_bytes = 0
         self.item_ids: set[str] = set()
-        self.health = RelayHealth() if health is None else health
         self.durable_checkpoints = False
-        self.loaded_checkpoint: dict[str, Any] | None = None
-        self.inventory_grace_seconds = inventory_grace_seconds
-        self._grace_task: asyncio.Task[None] | None = None
-        self._staging: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
-            maxsize=DEFAULT_STAGING_LIMIT
-        )
-        self._staging_task: asyncio.Task[None] | None = None
-        self._staging_error: BaseException | None = None
+        # The current subscription delivered its complete inventory.
+        self.baseline_complete = False
 
     def start(self) -> None:
         self.task = asyncio.create_task(self.run(), name="dsh-event-sync")
-        if self.inventory_grace_seconds > 0:
-            self._grace_task = asyncio.create_task(
-                self._announce_after_grace(), name="dsh-sync-grace"
-            )
+        self.task.add_done_callback(self._finished)
+        # Refusals an earlier relay recorded keep their retry schedule.
+        for session_id, record in self.quarantined.items():
+            self._schedule_retry(session_id, record)
 
-    async def _announce_after_grace(self) -> None:
-        """Stop waiting for an inventory that may never come.
-
-        Readiness is gated on `session.inventory.complete` so a session is not
-        served before its history is ingested. That event is not guaranteed: a
-        bridge that never sends it left the instance on `starting` forever, and
-        the supervisor refuses every operation while an instance is starting —
-        so the runtime could not be used at all, which is worse than serving a
-        session whose history is still filling in.
-
-        The wait is therefore bounded. Reaching the deadline means the stream is
-        subscribed and the client is connected, which is enough for the runtime
-        to answer requests; the ingest continues in the background either way.
-        """
-        try:
-            await asyncio.sleep(self.inventory_grace_seconds)
-        except asyncio.CancelledError:
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        # Whatever ended the loop, the owner gets to decide whether to start a
+        # new relay; a relay must never disappear silently.
+        if task.cancelled():
             return
-        if self.health.announced:
-            return
+        error = task.exception()
+        if error is not None:
+            logger.error("DSH event sync stopped unexpectedly ({}): {}", type(error).__name__, error)
+        if self.on_exit is not None:
+            self.on_exit(self, error)
+
+    async def _baseline_completed(self) -> None:
+        self.baseline_complete = True
+        await self._report_health("running")
+
+    async def _report_health(self, status: str) -> None:
+        # Status is best effort: the backend socket may be down while the
+        # bridge is fine, and a failed report must not take the sync with it.
         if not self.client.connected:
-            # A dead connection is not readiness; the reconnect path owns it.
+            # The runtime reports the lost Bridge; a late "running" must not overwrite it.
             return
-        logger.warning(
-            "DSH inventory did not complete within {}s; serving with ingest in progress",
-            self.inventory_grace_seconds,
-        )
-        self.health.announced = True
-        with suppress(Exception):
-            await self.host.runtime_health_update("running")
-
-    def accept(self, payload: Mapping[str, Any]) -> None:
         try:
-            self.queue.put_nowait(dict(payload))
-        except asyncio.QueueFull:
-            self.restart()
-
-    def restart(self, stream_id: str | None = None) -> None:
-        if stream_id and self.stream_id and stream_id != self.stream_id:
-            return
-        while not self.queue.empty():
-            self.queue.get_nowait()
-        self.queue.put_nowait(None)
+            await self.host.runtime_health_update(status)
+        except Exception as error:  # noqa: BLE001 - reporting never interrupts sync
+            logger.debug("DSH sync health report skipped ({})", type(error).__name__)
 
     async def close(self) -> None:
-        if self.task and self.task is not asyncio.current_task():
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+        if self._close_task is None:
+            self._closing = True
+            if self.subscription_id is not None:
+                self.registry.remove(self.subscription_id, self)
+            self.confirmed.set()
+            self._close_task = asyncio.create_task(self._close())
+        await asyncio.shield(self._close_task)
+
+    async def _close(self) -> None:
+        # subscribe() needs ingest_lock in its finally block. Cancel the uploads
+        # holding that lock before waiting for either the uploads or subscription.
+        tasks = list(self._ingest_tasks | self.retry_tasks)
+        if self.task is not None:
+            tasks.append(self.task)
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         self.clear_snapshot()
 
     def clear_snapshot(self) -> None:
@@ -186,61 +250,12 @@ class SyncRelay:
 
     async def operation(self, op: dict[str, Any]) -> None:
         kind = op.get("kind")
-        if kind in {"checkpoint.load", "checkpoint.save", "checkpoint.delete"}:
-            if not self.durable_checkpoints or self.snapshot is not None:
-                raise ValueError("Checkpoint operation outside a committed sync boundary")
-            external_id = op.get("externalSessionId")
-            if not isinstance(external_id, str) or not external_id:
-                raise ValueError("Checkpoint requires an external session identity")
-            key = f"dsh/sync/checkpoints/{external_id}"
-            if kind == "checkpoint.load":
-                self.loaded_checkpoint = _checkpoint(await self.host.sync_state_read(key))
-            elif kind == "checkpoint.delete":
-                await self.host.sync_state_delete(key)
-            else:
-                checkpoint = _checkpoint(op.get("checkpoint"))
-                if checkpoint is None:
-                    raise ValueError("Invalid DSH checkpoint")
-                # All preceding history operations were submitted in order, and
-                # this barrier is what makes the recorded sequence honest: the
-                # Server now holds them, so replaying from this checkpoint can
-                # never skip an item the platform never received. The Host
-                # publishes without waiting for the upload, because a feed that
-                # acknowledged its peer only after a remote round trip could not
-                # keep up with the peer's flush cadence at all.
-                await self.host.flush_runtime_notifications()
-                await self.host.sync_state_write(key, checkpoint)
-        elif kind == "snapshot.begin":
-            self.clear_snapshot()
-            self.snapshot = op
-
-        elif kind in {"snapshot.items", "snapshot.commit", "snapshot.abort"}:
-            if not self.snapshot or any(op.get(k) != self.snapshot.get(k) for k in ("snapshotId", "sessionId")):
-                raise ValueError("Snapshot page has a different capture identity")
-            if kind == "snapshot.items":
-                for raw in op["items"]:
-                    item = timeline_item(raw)
-                    if item.session_id != op["sessionId"] or item.id in self.item_ids:
-                        raise ValueError("Invalid snapshot item identity")
-                    self.item_ids.add(item.id)
-                await self.store_items(op["items"])
-            elif kind == "snapshot.commit":
-                if len(self.item_ids) != op.get("totalItems") or op.get("throughSeq") != self.snapshot["throughSeq"]:
-                    raise ValueError("Incomplete snapshot; previous backend history remains intact")
-                items = await self.load_items()
-                meta = self.snapshot["meta"]
-                # Reuse the existing complete snapshot API only after every page is received.
-                await self.host.publish_runtime_notifications("dsh", [
-                    {"method": "session.meta.upsert", "params": {"sessionId": op["sessionId"], **meta}},
-                    {"method": "timeline.sync", "params": {"sessionId": op["sessionId"],
-                        "externalSessionId": meta["externalSessionId"], "items": items, "complete": True}},
-                ])
-                self.clear_snapshot()
-            else:
-                self.clear_snapshot()
-        elif kind == "notifications":
+        if kind == "notifications":
             pending: list[dict[str, Any]] = []
-            for notice in op["notifications"]:
+            for raw in op["notifications"]:
+                notice = self.unquarantined(raw)
+                if notice is None:
+                    continue
                 if self.durable_checkpoints and notice.get("method") in _DURABLE_NOTIFICATIONS:
                     params = notice.get("params")
                     if not isinstance(params, dict):
@@ -262,18 +277,141 @@ class SyncRelay:
         else:
             raise ValueError(f"Unsupported bridge operation: {kind}")
 
+    async def deliver_snapshot(self, session_id: str, snapshot: dict[str, Any]) -> None:
+        meta = snapshot["meta"]
+        items = _with_event_time(self.iter_items(), meta.get("lastActivityAt"))
+        try:
+            # With durable checkpoints every earlier notification of the feed has
+            # landed before its capture, so the upload need not queue behind, or
+            # hold back, the other notifications of the Connector.
+            await self.host.publish_runtime_snapshot(
+                "dsh", session_id, meta, items, ordered=not self.durable_checkpoints,
+            )
+        except (ConnectorIngestRejectedError, httpx.HTTPStatusError) as error:
+            if isinstance(error, httpx.HTTPStatusError) and not 400 <= error.response.status_code < 500:
+                raise
+            await self.quarantine(session_id, meta.get("externalSessionId"), snapshot.get("throughSeq"), error)
+            return
+        await self.release(session_id, meta)
+
+    async def quarantine(self, session_id: str, external_id: str | None, through_seq: Any, error: Exception) -> None:
+        """Isolate one session whose history the backend refused for good."""
+
+        too_large = isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 413
+        previous = self.quarantined.get(session_id)
+        attempts = previous.attempts + 1 if previous is not None else 1
+        delay = min(self._retry_base(too_large) * 2 ** (attempts - 1), QUARANTINE_MAX_RETRY_DELAY_SECONDS)
+        record = _Quarantine(
+            external_id, through_seq,
+            "history_too_large" if too_large else "history_rejected",
+            attempts=attempts, retry_at=asyncio.get_running_loop().time() + delay,
+        )
+        self.quarantined[session_id] = record
+        # Captures are withheld until the retry, so it must exist even if the
+        # report below fails.
+        self._schedule_retry(session_id, record)
+        logger.warning(
+            "DSH session history refused by the backend; session quarantined session_id={} reason={} attempts={} error={}",
+            session_id, record.reason, record.attempts, error,
+        )
+        await self.host.publish_runtime_notifications("dsh", [{
+            "method": "session.source.updated",
+            "params": {"sessionId": session_id, "externalSessionId": external_id, **record.source_state()},
+        }])
+
+    def _retry_base(self, too_large: bool) -> float:
+        return self.quarantine_too_large_retry_delay if too_large else self.quarantine_retry_delay
+
+    def _schedule_retry(self, session_id: str, record: _Quarantine) -> None:
+        task = asyncio.create_task(self.retry_capture(session_id, record), name="dsh-sync-quarantine-retry")
+        self.retry_tasks.add(task)
+        task.add_done_callback(self.retry_tasks.discard)
+
+    async def retry_capture(self, session_id: str, record: _Quarantine) -> None:
+        """Ask the plugin for a fresh complete capture of a quarantined session once it is due."""
+
+        attempts = record.attempts
+        delay = record.retry_at - asyncio.get_running_loop().time()
+        while True:
+            await asyncio.sleep(max(delay, 0.0))
+            if self.quarantined.get(session_id) is not record:
+                return  # Released, or a newer refusal owns the retry.
+            try:
+                await self.client.request("refreshSync", {
+                    "sessionId": session_id, "externalSessionId": record.external_session_id,
+                })
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 - keep retrying this session only
+                logger.warning("DSH quarantined session refresh failed session_id={} error_type={}", session_id, type(error).__name__)
+                attempts += 1
+                delay = min(
+                    self._retry_base(record.reason == "history_too_large") * 2 ** (attempts - 1),
+                    QUARANTINE_MAX_RETRY_DELAY_SECONDS,
+                )
+                continue
+            return
+
+    async def release(self, session_id: str, meta: Mapping[str, Any]) -> None:
+        record = self.quarantined.pop(session_id, None)
+        if record is None:
+            return
+        logger.info("DSH session history accepted after quarantine session_id={} attempts={}", session_id, record.attempts)
+        source = meta.get("sourceState")
+        if not isinstance(source, dict) or source.get("availability") != "available":
+            source = {"availability": "available"}
+        # The capture's own source fact may predate the "unavailable" observation
+        # published while it was refused; restate it as of now.
+        await self.host.publish_runtime_notifications("dsh", [{
+            "method": "session.source.updated",
+            "params": {"sessionId": session_id, "externalSessionId": meta.get("externalSessionId"),
+                       **source, "observedAt": _observed_now(), "observationOrigin": "event"},
+        }])
+
+    def unquarantined(self, notice: dict[str, Any]) -> dict[str, Any] | None:
+        """Drop or rewrite a plugin notification that would contradict a quarantine."""
+
+        if not self.quarantined:
+            return notice
+        method, params = notice.get("method"), notice.get("params")
+        if not isinstance(params, dict):
+            return notice
+        record = self._quarantine_for(params)
+        if record is not None:
+            if method in _QUARANTINED_HISTORY:
+                record.stale = True
+                return None
+            if method == "session.source.updated" and params.get("availability") == "available":
+                return None
+            source = params.get("sourceState")
+            if method == "session.meta.upsert" and isinstance(source, dict) and source.get("availability") == "available":
+                return {**notice, "params": {**params, "sourceState": record.source_state()}}
+        if method == "session.inventory.complete" and isinstance(params.get("sessions"), list):
+            sessions = [
+                {**entry, "sourceState": quarantined.source_state()}
+                if isinstance(entry, dict) and (quarantined := self._quarantine_for(entry)) is not None else entry
+                for entry in params["sessions"]
+            ]
+            return {**notice, "params": {**params, "sessions": sessions}}
+        return notice
+
+    def _quarantine_for(self, params: Mapping[str, Any]) -> _Quarantine | None:
+        session_id = params.get("sessionId")
+        return self.quarantined.get(session_id) if isinstance(session_id, str) else None
+
     async def ingest_notifications(self, notifications: list[dict[str, Any]]) -> None:
         if not notifications:
             return
+        loop = asyncio.get_running_loop()
+        drafts = all(_streaming_draft(notice) for notice in notifications)
+        started = loop.time()
         await self.host.publish_runtime_notifications("dsh", notifications)
+        streaming = drafts and self.last_draft_post > float("-inf")
+        self.last_draft_post = started if drafts else float("-inf")
+        if streaming and (hold := started + self.streaming_post_interval - loop.time()) > 0:
+            await asyncio.sleep(hold)
         if any(n["method"] == "session.inventory.complete" and n["params"].get("complete") is True for n in notifications):
-            # Mark readiness here too. `publish_notification` sets this as well,
-            # and the two paths see the same event depending on whether it
-            # arrived in a batch or on its own — so leaving it unset here made
-            # the flag depend on delivery shape, and a later reconnect would
-            # re-announce "starting" over a runtime that was already serving.
-            self.health.announced = True
-            await self.host.runtime_health_update("running")
+            await self._baseline_completed()
 
     async def store_items(self, items: list[dict[str, Any]]) -> None:
         self.item_bytes += object_bytes(items)
@@ -295,24 +433,17 @@ class SyncRelay:
             await task
             raise
 
-    async def load_items(self) -> list[dict[str, Any]]:
+    def iter_items(self) -> Iterator[dict[str, Any]]:
         if self.file is None:
-            return self.items
-        task = asyncio.create_task(asyncio.to_thread(self.read_spool))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await task
-            raise
-
-    def read_spool(self) -> list[dict[str, Any]]:
+            yield from self.items
+            return
         self.file.seek(0)
-        items: list[dict[str, Any]] = []
         while True:
             try:
-                items.extend(pickle.load(self.file))
+                page = pickle.load(self.file)
             except EOFError:
-                return items
+                return
+            yield from page
 
     async def publish_notification(self, notice: dict[str, Any]) -> None:
         method, params = notice.get("method"), notice.get("params")
@@ -362,8 +493,7 @@ class SyncRelay:
         elif method in {"session.inventory.begin", "session.inventory.complete"}:
             await self.host.publish_runtime_notifications("dsh", [notice])
             if method == "session.inventory.complete" and params.get("complete") is True:
-                self.health.announced = True
-                await self.host.runtime_health_update("running")
+                await self._baseline_completed()
         else:
             raise ValueError(f"Unsupported runtime notification: {method}")
 
@@ -371,138 +501,200 @@ class SyncRelay:
         try:
             while True:
                 try:
-                    await self.consume()
+                    await self.subscribe()
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:  # noqa: BLE001 - isolate and recover a failed feed
-                    logger.warning("DSH event sync interrupted; resubscribing for history calibration ({})", type(error).__name__)
-                    if not self.health.announced:
-                        await self.host.runtime_health_update("starting", {
-                            "code": "runtime_sync_interrupted", "message": "DSH 会话同步中断，正在重试…", "retryable": True,
-                        })
+                    self.failures += 1
+                    delay = min(self.retry_delay * 2 ** (self.failures - 1), MAX_RETRY_DELAY_SECONDS)
+                    logger.warning(
+                        "DSH event sync interrupted; resubscribing in {:.1f}s ({}: {})",
+                        delay, type(error).__name__, error,
+                    )
                     if not self.client.connected:
                         return
+                    await self._report_health("running")
                     self.clear_snapshot()
-                    await asyncio.sleep(self.retry_delay)
-                    while not self.queue.empty():
-                        self.queue.get_nowait()
+                    await asyncio.sleep(delay)
         finally:
             self.clear_snapshot()
 
-    async def consume(self) -> None:
-        # Subscription replaces only this feed. Concurrent RPC requests keep
-        # their connection and are never cancelled by an ingest/sync failure.
-        #
-        # Received operations are handed to one ordered worker and acknowledged
-        # as soon as they are accepted, instead of being processed inside this
-        # loop. The bridge is stop-and-wait: it will not send batch N+1 until
-        # batch N is acknowledged, so doing the upload here made the whole live
-        # stream advance at one remote round trip per batch. The bridge wants
-        # thirty batches a second; a round trip bought two. Its event buffer
-        # then overflowed, the stream failed, and every session was recalibrated
-        # — which is what users saw as activity arriving minutes late or not at
-        # all. Durability is unchanged: the worker still processes operations in
-        # order, and a checkpoint waits for its data before it is recorded.
-        self._staging_error = None
-        self._staging_task = asyncio.create_task(
-            self._drain_operations(), name="dsh-sync-operations"
-        )
+    async def subscribe(self) -> None:
+        """Run the plugin's sync stream for as long as it stays open."""
+        subscription_id = uuid.uuid4().hex
+        self.registry.add(subscription_id, self)
+        self.subscription_id = subscription_id
+        self.projection_version = None
+        self.expected_batch = 1
+        self.baseline_complete = False
+        self.confirmed.clear()
         try:
-            # Announce only once per instance: a replacement feed must not take
-            # working sessions offline on every reconnect.
-            if not self.health.announced:
-                await self.host.runtime_health_update("starting", {
-                    "code": "runtime_initializing", "message": "正在同步 DSH 会话…", "retryable": True,
-                })
-            subscription = await self.client.request("runtime.sync.subscribe", {"checkpointVersion": 1})
-            projection_version = subscription.get("projectionVersion")
-            if projection_version not in SUPPORTED_PROJECTION_VERSIONS:
-                raise ValueError("Unsupported DSH projection version")
-            stream_id, expected = subscription["streamId"], 1
-            self.durable_checkpoints = subscription.get("checkpointVersion") == 1
-            self.stream_id = stream_id
-            while True:
-                batch = await self.queue.get()
-                if batch is None:
-                    if self._staging_error is not None:
-                        raise self._staging_error
-                    raise RuntimeError("The DSH sync stream needs a new subscription")
-                if batch.get("streamId") != stream_id:
+            await self._report_health("running")
+            async for event in self.client.stream("sync", {"subscriptionId": subscription_id, "checkpointVersion": 1}):
+                if event.get("kind") != "subscribed":
                     continue
-                if batch.get("batchSeq") != expected:
-                    raise ValueError("Out-of-order event batch; reconnect to recalibrate")
-                if batch.get("projectionVersion") != projection_version or not isinstance(batch.get("operations"), list) or not batch["operations"]:
-                    raise ValueError("Invalid DSH event batch")
-                self.loaded_checkpoint = None
-                # A checkpoint load only reads local state, and its result has
-                # to travel back inside this batch's acknowledgement, so it is
-                # served here rather than queued behind the uploads.
-                served = []
-                for operation in batch["operations"]:
-                    if operation.get("kind") in {"checkpoint.load", "checkpoint.delete"}:
-                        await self.operation(operation)
-                        served.append(operation)
-                    else:
-                        await self._stage(operation)
-                ack = {"streamId": stream_id, "batchSeq": expected}
-                if any(op.get("kind") == "checkpoint.load" for op in served):
-                    ack["checkpoint"] = self.loaded_checkpoint
-                await self.client.request("runtime.sync.ack", ack)
-                expected += 1
+                if event.get("projectionVersion") not in (2, 3):
+                    raise ValueError("Unsupported DSH projection version")
+                self.durable_checkpoints = event.get("checkpointVersion") == 1
+                self.projection_version = event["projectionVersion"]
+                self.confirmed.set()
+            raise RuntimeError("The DSH plugin ended the sync stream")
         finally:
-            await self._stop_staging()
-            self.clear_snapshot()
+            self.registry.remove(subscription_id, self)
+            self.subscription_id = None
+            self.confirmed.set()
+            async with self.ingest_lock:
+                self.clear_snapshot()
 
-    async def _stage(self, operation: dict[str, Any]) -> None:
-        if self._staging_error is not None:
-            raise self._staging_error
-        # `put` waits when the worker is behind, which withholds the
-        # acknowledgement and lets the bridge's own timeout drive recovery.
-        await self._staging.put(operation)
-        if self._staging_error is not None:
-            raise self._staging_error
-
-    async def _drain_operations(self) -> None:
+    async def ingest(self, batch: SyncBatch) -> None:
+        """Run one batch; returning is the plugin's acknowledgement."""
+        task = asyncio.current_task()
+        if task is not None:
+            self._ingest_tasks.add(task)
         try:
-            while True:
-                operation = await self._staging.get()
-                try:
-                    await self.operation(operation)
-                finally:
-                    self._staging.task_done()
-        except asyncio.CancelledError:
+            await self._await_subscription()
+            await self._ingest_locked(batch)
+        except (asyncio.CancelledError, MeshCallError, ConnectorNetworkError):
+            # An unreachable Server is retried by the plugin, not a rejected batch.
             raise
-        except BaseException as error:  # noqa: BLE001 - surfaced to the feed loop
-            # The feed must not keep acknowledging batches whose operations are
-            # no longer being applied; resubscribing is the recovery.
-            self._staging_error = error
+        except Exception as error:
+            # The plugin only sees an internal error; keep the facts that decided it.
             logger.warning(
-                "DSH sync operation failed; resubscribing for history calibration ({})",
-                type(error).__name__,
+                "DSH sync batch rejected subscription={} batch_subscription={} batch_seq={} expected_batch={} "
+                "projection={} batch_projection={} operations={} error={}: {}",
+                self.subscription_id, batch.subscriptionId, batch.batchSeq, self.expected_batch,
+                self.projection_version, batch.projectionVersion, len(batch.operations), type(error).__name__, error,
             )
-            # A feed blocked in `_staging.put()` is not waiting on `queue`, so
-            # the sentinel below cannot reach it: with the queue full and its
-            # only consumer gone, it would wait forever and the relay would hang
-            # until it was cancelled from outside. Draining makes room so the
-            # put returns, and `_stage` then raises the error on its next check.
-            while not self._staging.empty():
-                self._staging.get_nowait()
-                self._staging.task_done()
-            # `restart` wakes a feed that is waiting for its next batch. Keep
-            # the error itself so the feed reports the real cause.
-            while not self.queue.empty():
-                self.queue.get_nowait()
-            with suppress(asyncio.QueueFull):
-                self.queue.put_nowait(None)
+            raise
+        finally:
+            if task is not None:
+                self._ingest_tasks.discard(task)
 
-    async def _stop_staging(self) -> None:
-        task, self._staging_task = self._staging_task, None
-        if task is not None and task is not asyncio.current_task():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        while not self._staging.empty():
-            self._staging.get_nowait()
-            self._staging.task_done()
+    async def _ingest_locked(self, batch: SyncBatch) -> None:
+        async with self.ingest_lock:
+            if batch.subscriptionId != self.subscription_id or self.projection_version is None:
+                # Not acknowledged: the plugin saves checkpoints only after an
+                # acknowledgement, and this batch was never applied.
+                raise MeshCallError(SUBSCRIPTION_UNKNOWN, "The DSH sync subscription already ended")
+            if batch.batchSeq == self.expected_batch - 1:
+                # A delivery whose acknowledgement was lost may be retried; the
+                # original application already advanced the sequence, so acking
+                # it again keeps the declared idempotency instead of failing the
+                # whole feed as out-of-order.
+                return
+            if batch.batchSeq != self.expected_batch:
+                raise ValueError("Out-of-order event batch; resubscribe to recalibrate")
+            if batch.projectionVersion != self.projection_version:
+                raise ValueError("Invalid DSH event batch")
+            for operation in batch.operations:
+                await self.operation(operation)
+            self.expected_batch += 1
+            self.failures = 0
+
+    async def serialized[T](self, operation: Callable[[], Awaitable[T]]) -> T:
+        """Run one snapshot or checkpoint operation with the batches, tracked for close()."""
+        self._ensure_open()
+        task = asyncio.current_task()
+        if task is not None:
+            self._ingest_tasks.add(task)
+        try:
+            async with self.ingest_lock:
+                self._ensure_open()
+                return await operation()
+        finally:
+            if task is not None:
+                self._ingest_tasks.discard(task)
+
+    async def _await_subscription(self) -> None:
+        self._ensure_open()
+        await asyncio.wait_for(self.confirmed.wait(), SUBSCRIBE_CONFIRM_TIMEOUT_SECONDS)
+        self._ensure_open()
+
+    def _ensure_open(self) -> None:
+        if self._closing:
+            raise RuntimeError("The DSH sync relay is closing")
+
+    async def load_checkpoint(self, external_session_id: str) -> dict[str, Any] | None:
+        await self._await_subscription()
+        if not self.durable_checkpoints:
+            return None
+        return _checkpoint(await self.host.sync_state_read(f"dsh/sync/checkpoints/{external_session_id}"))
+
+    async def save_checkpoint(self, external_session_id: str, checkpoint: dict[str, Any]) -> None:
+        await self._await_subscription()
+        if not self.durable_checkpoints:
+            return
+        value = _checkpoint(checkpoint)
+        if value is None:
+            raise ValueError("Invalid DSH checkpoint")
+        if any(record.external_session_id == external_session_id for record in self.quarantined.values()):
+            # The plugin believes its capture was ingested; it was not.
+            # A later subscription must not resume from that boundary.
+            logger.debug("DSH checkpoint withheld for quarantined session external_id={}", external_session_id)
+            return
+        await self.host.sync_state_write(f"dsh/sync/checkpoints/{external_session_id}", value)
+
+    async def delete_checkpoint(self, external_session_id: str) -> None:
+        await self._await_subscription()
+        await self.host.sync_state_delete(f"dsh/sync/checkpoints/{external_session_id}")
+
+    async def begin_snapshot(self, request: SnapshotRequest) -> None:
+        self.clear_snapshot()
+        record = self.quarantined.get(request.sessionId)
+        self.snapshot = {"captureId": request.captureId, "sessionId": request.sessionId,
+                         "meta": request.meta, "throughSeq": request.throughSeq,
+                         # The plugin captures an unpublished session again on each of its
+                         # changes. Before the retry is due such a capture would only be
+                         # refused again: drop its pages and keep the quarantine.
+                         "withheld": record is not None and asyncio.get_running_loop().time() < record.retry_at}
+
+    async def add_snapshot_page(self, page: SnapshotPage) -> None:
+        snapshot = self.snapshot
+        if snapshot is None:
+            raise ValueError("Snapshot page outside a capture")
+        if page.captureId != snapshot["captureId"]:
+            raise ValueError("Snapshot page belongs to a different capture")
+        if snapshot["withheld"]:
+            return
+        for raw in page.items:
+            item = timeline_item(raw)
+            if item.session_id != snapshot["sessionId"] or item.id in self.item_ids:
+                raise ValueError("Invalid snapshot item identity")
+            self.item_ids.add(item.id)
+        await self.store_items(page.items)
+
+    async def commit_snapshot(self, capture_id: str | None = None) -> SnapshotResult:
+        snapshot = self.snapshot
+        if snapshot is None:
+            raise ValueError("Snapshot commit outside a capture")
+        if capture_id is not None and snapshot.get("captureId") != capture_id:
+            raise ValueError("Snapshot commit belongs to a different capture")
+        session_id = snapshot["sessionId"]
+        if not snapshot["withheld"]:
+            await self.deliver_snapshot(session_id, snapshot)
+        self.clear_snapshot()
+        record = self.quarantined.get(session_id)
+        if record is None:
+            return SnapshotResult(accepted=True)
+        return SnapshotResult(accepted=False, quarantined=True, reason=record.reason)
+
+    async def abort_snapshot(self, capture_id: str | None = None) -> None:
+        # A stale stream must not clear the capture its replacement started.
+        if capture_id is not None and self.snapshot is not None and self.snapshot.get("captureId") != capture_id:
+            return
+        self.clear_snapshot()
+
+
+def _streaming_draft(notice: Mapping[str, Any]) -> bool:
+    params = notice.get("params")
+    item = params.get("item") if isinstance(params, Mapping) else None
+    return notice.get("method") == "timeline.itemUpsert" and isinstance(item, Mapping) and item.get("status") == "running"
+
+
+def _observed_now() -> str:
+    # Same shape as the plugin's Date.toISOString(); the backend orders
+    # observations by comparing these strings.
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def object_bytes(value: Any) -> int:

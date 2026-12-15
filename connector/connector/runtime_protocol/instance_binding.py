@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -199,6 +199,28 @@ class RuntimeInstanceHost(RuntimeHostClient):
     ) -> None:
         self._validate_native_runtime(runtime)
         await self.base.publish_runtime_notifications(runtime, notifications, runtime_id=self.instance.runtime_id)
+
+    async def publish_runtime_snapshot(
+        self,
+        runtime: str,
+        session_id: str,
+        meta: dict[str, Any],
+        items: Iterable[dict[str, Any]],
+        *,
+        runtime_id: str | None = None,
+        on_progress: Callable[[int], Awaitable[None]] | None = None,
+        ordered: bool = True,
+    ) -> None:
+        self._validate_native_runtime(runtime)
+        await self.base.publish_runtime_snapshot(
+            runtime,
+            session_id,
+            meta,
+            items,
+            runtime_id=self.instance.runtime_id,
+            on_progress=on_progress,
+            ordered=ordered,
+        )
 
     async def flush_runtime_notifications(self) -> None:
         self._validate_native_runtime(self.instance.runtime_type)

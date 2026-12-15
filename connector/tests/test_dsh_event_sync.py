@@ -1,21 +1,30 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from meshcall import MeshCallError
 
 from connector.runtime_protocol import (
-    RuntimeConfig,
     RuntimeInstanceHost,
     RuntimeInstanceSpec,
     timeline_content_hash,
 )
-from connector.runtimes.dsh.bridge.sync import RelayHealth, SyncRelay
+from connector.runtimes.dsh.bridge.host import (
+    SUBSCRIPTION_UNKNOWN,
+    SnapshotPage,
+    SnapshotRequest,
+    SubscriptionRegistry,
+    SyncBatch,
+)
+from connector.runtimes.dsh.bridge.sync import SyncRelay
 from connector.runtimes.dsh.runtime import DshRuntime
 from connector.server.runtime_host import ConnectorRuntimeHost
 from connector.server.runtime_sync import RuntimeSyncRunner
+from tests.dsh_sync_helpers import add_page, begin_snapshot, ingest, ready_relay
 
 
 def item(item_id="one", session_id="session"):
@@ -27,88 +36,71 @@ def item(item_id="one", session_id="session"):
 
 
 def host():
-    return SimpleNamespace(publish_runtime_notifications=AsyncMock(), sync_state_write=AsyncMock(), runtime_health_update=AsyncMock())
-
-
-def operation(kind, **values):
-    return {"kind": kind, "sessionId": "session", "snapshotId": "capture", **values}
-
-
-def test_projection_v3_subscription_syncs_instead_of_resubscribing_forever():
-    """A Host that advertises projectionVersion 3 must be ingested, not dropped.
-
-    The Connector used to require exactly 2, so a v3 subscription raised
-    `ValueError` before the first batch was consumed: the relay resubscribed
-    once a second and the platform never received a session or a single event.
-    """
-    async def exercise():
-        acknowledged = asyncio.Event()
-        acks = []
-
-        async def request(method, params=None):
-            if method == "runtime.sync.subscribe":
-                return {"streamId": "stream-3", "projectionVersion": 3, "checkpointVersion": 1}
-            acks.append(params["batchSeq"])
-            acknowledged.set()
-
-        client = SimpleNamespace(request=request, writer=Mock(), connected=True)
-        relay = SyncRelay(client, host(), retry_delay=0.01)
-        relay.start()
-        try:
-            await asyncio.sleep(0)
-            relay.accept({"streamId": "stream-3", "batchSeq": 1, "projectionVersion": 3, "operations": [
-                {"kind": "notifications", "notifications": [
-                    {"method": "session.state.updated", "params": {"sessionId": "session", "status": "idle"}}]}]})
-            await asyncio.wait_for(acknowledged.wait(), 1)
-            assert acks == [1]
-        finally:
-            await relay.close()
-    asyncio.run(exercise())
-
-
-def test_batch_projection_version_must_match_its_own_subscription():
-    async def exercise():
-        async def request(method, params=None):
-            if method == "runtime.sync.subscribe":
-                return {"streamId": "stream-3", "projectionVersion": 3, "checkpointVersion": 1}
-            raise AssertionError("a mismatched batch must never be acknowledged")
-
-        relay = SyncRelay(SimpleNamespace(request=request), host(), retry_delay=0.01)
-        task = asyncio.create_task(relay.consume())
-        try:
-            await asyncio.sleep(0)
-            relay.accept({"streamId": "stream-3", "batchSeq": 1, "projectionVersion": 2, "operations": [
-                {"kind": "notifications", "notifications": [
-                    {"method": "session.state.updated", "params": {"sessionId": "session", "status": "idle"}}]}]})
-            with pytest.raises(ValueError, match="Invalid DSH event batch"):
-                await asyncio.wait_for(task, 1)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-    asyncio.run(exercise())
+    receiver = SimpleNamespace(publish_runtime_notifications=AsyncMock(), sync_state_write=AsyncMock(), runtime_health_update=AsyncMock())
+    async def snapshot(runtime, session_id, meta, items, **kwargs):
+        await receiver.publish_runtime_notifications(runtime, [
+            {"method": "session.meta.upsert", "params": {"sessionId": session_id, **meta}},
+            {"method": "timeline.sync", "params": {"sessionId": session_id, "externalSessionId": meta["externalSessionId"], "items": list(items), "complete": True}},
+        ], **kwargs)
+    receiver.publish_runtime_snapshot = snapshot
+    return receiver
 
 
 def test_snapshot_replacement_waits_for_complete_capture_and_preserves_empty_snapshot():
     async def exercise():
         receiver = host()
-        relay = SyncRelay(Mock(), receiver)
+        relay = ready_relay(receiver)
         try:
-            await relay.operation(operation("snapshot.begin", throughSeq=12,
-                meta={"externalSessionId": "native", "cwd": "/repo"}))
-            await relay.operation(operation("snapshot.items", items=[item()]))
+            await begin_snapshot(relay, session_id="session", through_seq=12,
+                meta={"externalSessionId": "native", "cwd": "/repo"})
+            await add_page(relay, [item()])
+            # Streamed pages are buffered; nothing replaces the previous history before commit.
             receiver.publish_runtime_notifications.assert_not_awaited()
-            with pytest.raises(ValueError, match="Incomplete snapshot"):
-                await relay.operation(operation("snapshot.commit", totalItems=2, throughSeq=12))
+            await add_page(relay, [item("two")])
             receiver.publish_runtime_notifications.assert_not_awaited()
-            await relay.operation(operation("snapshot.items", items=[item("two")]))
-            await relay.operation(operation("snapshot.commit", totalItems=2, throughSeq=12))
+            result = await relay.commit_snapshot()
+            assert result.accepted is True
             notices = receiver.publish_runtime_notifications.call_args.args[1]
             assert [n["method"] for n in notices] == ["session.meta.upsert", "timeline.sync"]
             assert notices[1]["params"]["complete"] is True
             assert [i["id"] for i in notices[1]["params"]["items"]] == ["one", "two"]
-            await relay.operation(operation("snapshot.begin", throughSeq=0, meta={"externalSessionId": "native"}))
-            await relay.operation(operation("snapshot.commit", totalItems=0, throughSeq=0))
+            await begin_snapshot(relay, session_id="session", through_seq=0, meta={"externalSessionId": "native"})
+            await relay.commit_snapshot()
             assert receiver.publish_runtime_notifications.call_args.args[1][1]["params"]["items"] == []
+        finally:
+            await relay.close()
+    asyncio.run(exercise())
+
+
+def test_snapshot_items_are_dated_by_their_event_time_not_by_the_sync_moment():
+    """#277: an untimed item is dated at ingest, so a first import sorted by sync order."""
+    async def exercise():
+        receiver = host()
+        relay = ready_relay(receiver)
+        try:
+            evented = {**item("evented"), "source": {"runtime": "dsh", "time": 1779096600000}}
+            odd_time = {**item("odd"), "source": {"runtime": "dsh", "time": "yesterday"}}
+            dated = {**item("dated"), "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z",
+                     "source": {"runtime": "dsh", "time": 1779096600000}}
+            await begin_snapshot(relay, meta={"externalSessionId": "native", "lastActivityAt": "2026-05-20T15:00:00.000Z"})
+            await add_page(relay, [evented, item(), odd_time, dated])
+            await relay.commit_snapshot()
+            items = receiver.publish_runtime_notifications.call_args.args[1][1]["params"]["items"]
+            assert [(i["id"], i["createdAt"], i["updatedAt"]) for i in items] == [
+                # Each message keeps its own DSH event time.
+                ("evented", "2026-05-18T09:30:00.000Z", "2026-05-18T09:30:00.000Z"),
+                # Without one, the session's last activity is the best estimate.
+                ("one", "2026-05-20T15:00:00.000Z", "2026-05-20T15:00:00.000Z"),
+                ("odd", "2026-05-20T15:00:00.000Z", "2026-05-20T15:00:00.000Z"),
+                # Items that already carry a time keep it.
+                ("dated", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
+            ]
+            # Without any time there is nothing better than the backend's own stamp.
+            await begin_snapshot(relay, meta={"externalSessionId": "native"})
+            await add_page(relay, [item()])
+            await relay.commit_snapshot()
+            untimed = receiver.publish_runtime_notifications.call_args.args[1][1]["params"]["items"][0]
+            assert "createdAt" not in untimed and "updatedAt" not in untimed
         finally:
             await relay.close()
     asyncio.run(exercise())
@@ -117,16 +109,17 @@ def test_snapshot_replacement_waits_for_complete_capture_and_preserves_empty_sna
 def test_snapshot_abort_foreign_items_and_duplicate_pages_do_not_publish_partial_history():
     async def exercise():
         receiver = host()
-        relay = SyncRelay(Mock(), receiver)
+        relay = ready_relay(receiver)
         try:
-            await relay.operation(operation("snapshot.begin", throughSeq=1, meta={"externalSessionId": "native"}))
+            await begin_snapshot(relay, session_id="session", through_seq=1, meta={"externalSessionId": "native"})
             with pytest.raises(ValueError, match="identity"):
-                await relay.operation(operation("snapshot.items", items=[item(session_id="other")]))
-            await relay.operation(operation("snapshot.items", items=[item()]))
+                await add_page(relay, [item(session_id="other")])
+            await add_page(relay, [item()])
             with pytest.raises(ValueError, match="identity"):
-                await relay.operation(operation("snapshot.items", items=[item()]))
-            await relay.operation(operation("snapshot.abort"))
-            assert relay.file is None
+                await add_page(relay, [item()])
+            await relay.abort_snapshot()
+            assert relay.file is None and relay.snapshot is None
+            assert relay.items == [] and relay.item_ids == set()
             receiver.publish_runtime_notifications.assert_not_awaited()
         finally:
             await relay.close()
@@ -137,55 +130,133 @@ def test_snapshot_abort_foreign_items_and_duplicate_pages_do_not_publish_partial
 @pytest.mark.parametrize("projection_version", [2, 3])
 def test_relay_failure_resubscribes_without_closing_concurrent_rpc(reject, projection_version):
     async def exercise():
-        entered, release, acknowledged = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        entered, release = asyncio.Event(), asyncio.Event()
+        stream_failed, resubscribed = asyncio.Event(), asyncio.Event()
         acks = []
-        subscriptions = 0
-        resubscribed = asyncio.Event()
+        streams = 0
+        deliveries = 0
 
         async def publish(*args, **kwargs):
+            nonlocal deliveries
             assert kwargs["session_id"] == "session" and kwargs["runtime"] == "dsh"
             entered.set()
             await release.wait()
-            if reject and subscriptions == 1:
+            deliveries += 1
+            if reject and deliveries == 1:
                 raise RuntimeError("delivery failed")
 
-        async def request(method, params=None):
-            nonlocal subscriptions
-            if method == "runtime.sync.subscribe":
-                subscriptions += 1
-                if subscriptions > 1:
-                    resubscribed.set()
-                return {"streamId": f"stream-{subscriptions}", "projectionVersion": projection_version}
-            acks.append(params["batchSeq"])
-            acknowledged.set()
+        async def stream(method, params=None):
+            nonlocal streams
+            assert method == "sync"
+            streams += 1
+            if streams == 1:
+                yield {"kind": "subscribed", "projectionVersion": projection_version}
+                await stream_failed.wait()
+                raise RuntimeError("sync stream interrupted")
+            resubscribed.set()
+            yield {"kind": "subscribed", "projectionVersion": projection_version}
+            await asyncio.Event().wait()  # keep the replacement feed open
 
-        client = SimpleNamespace(request=request, writer=Mock(), connected=True)
+        registry = SubscriptionRegistry()
+        client = SimpleNamespace(stream=stream, connected=True, host=SimpleNamespace(registry=registry))
         relay = SyncRelay(client, SimpleNamespace(session_state_update=publish, runtime_health_update=AsyncMock()), retry_delay=0.01)
         relay.start()
+        op = {"kind": "notifications", "notifications": [{"method": "session.state.updated", "params": {"sessionId": "session", "status": "idle"}}]}
+
+        async def deliver():
+            await ingest(relay, op)
+            acks.append(relay.expected_batch - 1)
+
         try:
-            op = {"kind": "notifications", "notifications": [{"method": "session.state.updated", "params": {"sessionId": "session", "status": "idle"}}]}
-            await asyncio.sleep(0)
-            relay.accept({"streamId": "stream-1", "batchSeq": 1, "projectionVersion": projection_version, "operations": [op]})
+            await asyncio.wait_for(relay.confirmed.wait(), 1)
+            first = relay.subscription_id
+            batch = asyncio.create_task(deliver())
             await asyncio.wait_for(entered.wait(), 1)
-            # The batch is acknowledged on local receipt, while the upload it
-            # describes is still in flight. Waiting for the upload here is what
-            # capped the live stream at a remote round trip per batch.
-            await asyncio.wait_for(acknowledged.wait(), 1)
-            assert acks == [1]
+            # The batch is only acknowledged after delivery completed.
+            assert not batch.done() and acks == []
             release.set()
-            if not reject:
-                await asyncio.wait_for(acknowledged.wait(), 1)
-                relay.accept({"streamId": "stream-1", "batchSeq": 3, "projectionVersion": projection_version, "operations": [op]})
+            if reject:
+                with pytest.raises(RuntimeError, match="delivery failed"):
+                    await batch
+                assert acks == []
+            else:
+                await batch
+                assert acks == [1]
+            stream_failed.set()
             await asyncio.wait_for(resubscribed.wait(), 1)
-            assert acks == [1]
-            acknowledged.clear()
-            relay.restart("stream-1")  # A delayed old error cannot stop the new feed.
-            relay.accept({"streamId": "stream-2", "batchSeq": 1, "projectionVersion": projection_version, "operations": [op]})
-            await asyncio.wait_for(acknowledged.wait(), 1)
-            assert acks == [1, 1]
-            client.writer.close.assert_not_called()
+            # A batch delayed on the old subscription cannot touch the new feed.
+            with pytest.raises(MeshCallError, match="already ended") as rejected:
+                await relay.ingest(SyncBatch(
+                    subscriptionId=first or "", batchSeq=1,
+                    projectionVersion=projection_version, operations=[op],
+                ))
+            # A typed refusal, never an acknowledgement: the plugin saves
+            # checkpoints only for acknowledged batches.
+            assert rejected.value.code == SUBSCRIPTION_UNKNOWN
+            await deliver()
+            assert acks == ([1] if reject else [1, 1])
         finally:
             await relay.close()
+    asyncio.run(exercise())
+
+
+def test_replayed_batch_after_a_lost_acknowledgement_is_idempotent():
+    async def exercise():
+        relay = ready_relay(host())
+        try:
+            replay = SyncBatch(subscriptionId="sub", batchSeq=1, projectionVersion=3,
+                               operations=[{"kind": "workspace.inventory"}])
+            await relay.ingest(replay)
+            assert relay.expected_batch == 2
+            # The Router may redeliver a batch whose acknowledgement was lost;
+            # the original application already advanced the sequence.
+            await relay.ingest(replay)
+            assert relay.expected_batch == 2
+            with pytest.raises(ValueError, match="Out-of-order"):
+                await relay.ingest(SyncBatch(subscriptionId="sub", batchSeq=3, projectionVersion=3,
+                                             operations=[{"kind": "workspace.inventory"}]))
+        finally:
+            await relay.close()
+    asyncio.run(exercise())
+
+
+def test_a_streaming_reply_is_posted_at_most_once_per_interval():
+    def upsert(status, text):
+        content = {"text": text, "format": "markdown"}
+        return {"method": "timeline.itemUpsert", "params": {"sessionId": "session", "item": {
+            **item("reply"), "status": status, "content": content,
+            "contentHash": timeline_content_hash("message", status, "assistant", content)}}}
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        receiver = host()
+        posted = []
+        receiver.publish_runtime_notifications.side_effect = lambda runtime, notices, **kwargs: posted.append(
+            (loop.time(), [n["params"].get("item", n["params"])["status"] for n in notices]))
+        relay = ready_relay(receiver)
+        relay.streaming_post_interval = 0.1
+        try:
+            for text in ("a", "ab", "abc"):
+                await ingest(relay, {"kind": "notifications", "notifications": [upsert("running", text)]})
+            # A batch that finishes an item is never held, and neither is any other notification.
+            await ingest(relay, {"kind": "notifications", "notifications": [upsert("running", "abcd"), upsert("done", "abcde")]})
+            await ingest(relay, {"kind": "notifications", "notifications": [
+                {"method": "session.state.updated", "params": {"sessionId": "session", "status": "idle"}}]})
+            # Nor is a lone draft after other work (another session's baseline, say).
+            await ingest(relay, {"kind": "notifications", "notifications": [upsert("running", "x")]})
+            await ingest(relay, {"kind": "notifications", "notifications": [upsert("running", "xy")]})
+            returned = loop.time()
+        finally:
+            await relay.close()
+        times = [at for at, _ in posted]
+        assert [statuses for _, statuses in posted] == [
+            ["running"], ["running"], ["running"], ["running", "done"], ["idle"], ["running"], ["running"]]
+        gaps = [later - earlier for earlier, later in itertools.pairwise(times)]
+        assert gaps[0] < 0.05, "a single draft batch is acknowledged at once"
+        assert gaps[1] >= 0.09 and gaps[2] >= 0.09, "a streaming reply waits for the interval"
+        assert gaps[3] < 0.05 and gaps[4] < 0.05 and gaps[5] < 0.05
+        # Each post goes out as soon as it arrives; the acknowledgement is what waits.
+        assert returned - times[6] >= 0.09
     asyncio.run(exercise())
 
 
@@ -236,50 +307,26 @@ def test_legacy_workspace_inventory_does_not_write_projects_or_local_state():
     asyncio.run(exercise())
 
 
-def test_source_state_read_is_not_queued_behind_the_durable_ingest_path(tmp_path):
-    """The Server reads session.state before it will accept a message.
-
-    The durable ingest path drains the whole pending upload backlog under one
-    lock, so waiting on it spends the Server's 10s read budget on someone else's
-    upload and the user sees "runtime did not report its state in time" with the
-    message never sent. The observation is a latest-value fact and must travel
-    the typed notification path instead.
-    """
-
+def test_fresh_source_state_uses_the_typed_notification_path(tmp_path):
     async def exercise():
-        published = []
-        durable = AsyncMock()
-
-        async def session_source_update(observation):
-            published.append(observation)
-
+        source_update = AsyncMock()
+        publish = AsyncMock()
         runtime = DshRuntime(
             SimpleNamespace(values={"dshHome": str(tmp_path)}),
             SimpleNamespace(
-                publish_runtime_notifications=durable,
-                session_source_update=session_source_update,
+                publish_runtime_notifications=publish,
+                session_source_update=source_update,
             ),
         )
-        source = {
-            "availability": "archived",
-            "reason": "archived_in_dsh",
-            "observedAt": "2026-09-07T00:00:00Z",
-        }
-        runtime._request = AsyncMock(return_value={
-            "runtime": "dsh", "sessionId": "session", "externalSessionId": "native",
+        source = {"availability": "archived", "reason": "archived_in_dsh", "observedAt": "2026-09-07T00:00:00Z"}
+        runtime._request = AsyncMock(return_value={"runtime": "dsh", "sessionId": "session", "externalSessionId": "native",
             "status": "blocked", "selections": {}, "sourceState": source})
-
-        state = await asyncio.wait_for(runtime.get_session_state("session", "native"), 1)
-        assert state.status == "blocked"
-        durable.assert_not_awaited()
-        assert [item.session_id for item in published] == ["session"]
-        assert published[0].external_session_id == "native"
-        assert published[0].runtime == "dsh"
-        assert published[0].state.availability == "archived"
-        assert published[0].state.reason == "archived_in_dsh"
-        assert published[0].state.observed_at == "2026-09-07T00:00:00Z"
-        assert published[0].state.observation_origin == "operation"
-
+        assert (await runtime.get_session_state("session", "native")).status == "blocked"
+        # The observation is latest-wins; unlike a history snapshot it must not
+        # wait behind the upload backlog or the Server's session-state read
+        # times out while another session is being uploaded.
+        source_update.assert_awaited_once()
+        publish.assert_not_awaited()
         runtime._request.return_value = {"ok": False, "code": "session_archived", "message": "Archived in DSH",
             "result": {"sessionId": "session", "externalSessionId": "native", "sourceState": source}}
         result = await runtime.start_turn("session", "native", "hi", client_message_id="request")
@@ -325,12 +372,12 @@ def test_snapshot_buffer_reuses_small_objects_and_spills_large_captures_without_
             small = item()
             await relay.store_items([small])
             assert relay.file is None
-            assert (await relay.load_items())[0] is small
+            assert next(iter(relay.iter_items())) is small
             large = {"payload": "x" * (9 * 1024 * 1024)}
             await relay.store_items([large])
             assert relay.file is not None
             assert relay.items == []
-            assert await relay.load_items() == [small, large]
+            assert list(relay.iter_items()) == [small, large]
             relay.clear_snapshot()
             assert relay.file is None
             assert relay.items == []
@@ -386,171 +433,167 @@ def test_inventory_does_not_report_healthy_while_delivery_is_pending_or_incomple
     asyncio.run(run())
 
 
-def test_healthy_instance_keeps_running_across_feed_recalibration():
-    """A transient feed failure must not take a healthy instance out of service.
+def test_resubscribe_keeps_the_runtime_running_with_a_sync_phase():
+    async def exercise():
+        streams = 0
+        failed, resubscribed = asyncio.Event(), asyncio.Event()
 
-    The supervisor refuses every session operation unless the instance is
-    running, so demoting an already-healthy instance to "starting" wedges it:
-    the only promotion back to "running" is a completed inventory that the
-    interrupted feed has already delivered.
-    """
-    async def run():
+        async def stream(method, params=None):
+            nonlocal streams
+            streams += 1
+            yield {"kind": "subscribed", "projectionVersion": 3}
+            if streams == 1:
+                await failed.wait()
+                raise RuntimeError("sync stream interrupted")
+            resubscribed.set()
+            await asyncio.Event().wait()
+
+        registry = SubscriptionRegistry()
+        client = SimpleNamespace(stream=stream, connected=True, host=SimpleNamespace(registry=registry))
         receiver = host()
-        # connected=False ends the retry loop after the first failed subscription.
-        client = SimpleNamespace(connected=False, request=AsyncMock(side_effect=RuntimeError("feed dropped")))
         relay = SyncRelay(client, receiver, retry_delay=0.01)
-        await relay.publish_notification({
-            "method": "session.inventory.complete", "params": {"complete": True, "sessions": []},
-        })
-        receiver.runtime_health_update.assert_awaited_once_with("running")
-        receiver.runtime_health_update.reset_mock()
-        await relay.run()
-        receiver.runtime_health_update.assert_not_awaited()
-        assert relay.health.announced is True
-
-    asyncio.run(run())
-
-
-def test_replacement_feed_reuses_announced_health():
-    """A reconnect builds a new relay; it must not un-announce the instance.
-
-    Each bridge reconnect replaces the feed, and a full inventory can take
-    minutes on a large history. Re-announcing "starting" would take every
-    session offline for that whole window on every reconnect.
-    """
-    async def run():
-        health = RelayHealth()
-        receiver = host()
-        first = SyncRelay(Mock(), receiver, health=health)
-        await first.publish_notification({
-            "method": "session.inventory.complete", "params": {"complete": True, "sessions": []},
-        })
-        receiver.runtime_health_update.assert_awaited_once_with("running")
-
-        # A replacement feed for the same instance re-subscribes quietly.
-        receiver.runtime_health_update.reset_mock()
-        replacement = SimpleNamespace(connected=False, request=AsyncMock(side_effect=RuntimeError("feed dropped")))
-        second = SyncRelay(replacement, receiver, retry_delay=0.01, health=health)
-        await second.run()
-        receiver.runtime_health_update.assert_not_awaited()
-        assert second.health is health
-
-    asyncio.run(run())
-
-
-def test_bridge_exit_requires_a_fresh_inventory_before_serving_again():
-    """A genuine outage must re-announce only after the next full inventory."""
-    async def run():
-        runtime = DshRuntime(
-            RuntimeConfig("dsh", 3),
-            SimpleNamespace(runtime_error=AsyncMock(), runtime_health_update=AsyncMock()),
-        )
-        runtime._health.announced = True
-        await runtime._handle_exit(None)
-        assert runtime._health.announced is False
-        task = runtime._restart_task
-        runtime._stopping = True
-        if task is not None:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(run())
-
-
-def test_unhealthy_instance_still_reports_starting_while_recovering():
-    async def run():
-        receiver = host()
-        client = SimpleNamespace(connected=False, request=AsyncMock(side_effect=RuntimeError("feed dropped")))
-        relay = SyncRelay(client, receiver, retry_delay=0.01)
-        await relay.run()
-        assert receiver.runtime_health_update.await_count >= 1
-        assert receiver.runtime_health_update.call_args.args[0] == "starting"
-        assert relay.health.announced is False
-
-    asyncio.run(run())
-
-
-def test_readiness_is_not_blocked_forever_by_a_missing_inventory():
-    """A bridge that never sends inventory.complete must not wedge the runtime.
-
-    Readiness is gated on that event so a session is not served before its
-    history is ingested, but the event is not guaranteed. Waiting forever left
-    the instance on `starting`, and the supervisor refuses every operation while
-    an instance is starting — so the runtime could not be used at all.
-    """
-    import asyncio
-
-    health = RelayHealth()
-    host = SimpleNamespace(
-        session_state_update=AsyncMock(),
-        runtime_health_update=AsyncMock(),
-    )
-    client = SimpleNamespace(connected=True)
-
-    relay = SyncRelay(
-        client,
-        host,
-        health=health,
-        inventory_grace_seconds=0.05,
-    )
-
-    async def run() -> None:
         relay.start()
-        # The grace task promotes readiness without any inventory notification.
-        await asyncio.sleep(0.2)
-        assert health.announced is True, "the runtime becomes usable"
-        host.runtime_health_update.assert_awaited_with("running")
+        try:
+            await asyncio.wait_for(relay.confirmed.wait(), 1)
+            await ingest(relay, {"kind": "notifications", "notifications": [{
+                "method": "session.inventory.complete", "params": {"scanToken": "scan", "complete": True, "sessions": []},
+            }]})
+            assert relay.baseline_complete is True
+            failed.set()
+            await asyncio.wait_for(resubscribed.wait(), 1)
+            assert relay.baseline_complete is False
+            calls = receiver.runtime_health_update.await_args_list
+            # An interrupted or rebuilding feed never takes the runtime out of "running" (#504).
+            assert {call.args[0] for call in calls} == {"running"}
+            assert all("phase" not in call.kwargs for call in calls)
+        finally:
+            await relay.close()
+    asyncio.run(exercise())
+
+
+def test_interrupted_sync_with_a_lost_bridge_does_not_report_running():
+    async def exercise():
+        client = SimpleNamespace(connected=True, host=SimpleNamespace(registry=SubscriptionRegistry()))
+
+        async def stream(method, params=None):
+            client.connected = False
+            raise ConnectionError("bridge gone")
+            yield  # pragma: no cover - makes this an async generator
+
+        client.stream = stream
+        receiver = host()
+        relay = SyncRelay(client, receiver, retry_delay=0.01)
+        relay.start()
+        await asyncio.wait_for(relay.task, 1)
+        # The runtime reports the lost Bridge itself; the relay must not overwrite it.
+        assert [call.args[0] for call in receiver.runtime_health_update.await_args_list] == ["running"]
         await relay.close()
+    asyncio.run(exercise())
 
-    asyncio.run(run())
+
+def test_rejected_batch_logs_the_facts_that_decided_it(monkeypatch):
+    from connector.runtimes.dsh.bridge import sync as sync_module
+
+    async def exercise():
+        warnings = []
+        monkeypatch.setattr(sync_module.logger, "warning", lambda message, *args: warnings.append(message.format(*args)))
+        relay = ready_relay(host())
+        try:
+            with pytest.raises(ValueError, match="Out-of-order"):
+                await relay.ingest(SyncBatch(subscriptionId="sub", batchSeq=4, projectionVersion=3,
+                                             operations=[{"kind": "workspace.inventory"}]))
+            assert len(warnings) == 1
+            for fact in ("subscription=sub", "batch_subscription=sub", "batch_seq=4", "expected_batch=1",
+                         "projection=3", "batch_projection=3", "ValueError: Out-of-order"):
+                assert fact in warnings[0]
+        finally:
+            await relay.close()
+    asyncio.run(exercise())
 
 
-def test_a_completed_inventory_still_announces_immediately():
-    """The normal path is unchanged: the event announces readiness itself."""
-    import asyncio
 
-    health = RelayHealth()
+def test_unreachable_backend_is_not_logged_as_a_rejected_batch(monkeypatch):
+    from connector.runtimes.dsh.bridge import sync as sync_module
+    from connector.server.errors import ConnectorNetworkError
 
-    async def run() -> None:
-        host = SimpleNamespace(
-            session_state_update=AsyncMock(),
-            runtime_health_update=AsyncMock(),
-            publish_runtime_notifications=AsyncMock(),
+    async def exercise():
+        warnings = []
+        monkeypatch.setattr(sync_module.logger, "warning", lambda message, *args: warnings.append(message.format(*args)))
+        relay = ready_relay(host())
+
+        async def unreachable(_batch):
+            raise ConnectorNetworkError("backend ingest temporarily unavailable: HTTP 503")
+
+        monkeypatch.setattr(relay, "_ingest_locked", unreachable)
+        try:
+            with pytest.raises(ConnectorNetworkError):
+                await relay.ingest(SyncBatch(subscriptionId="sub", batchSeq=1, projectionVersion=3,
+                                             operations=[{"kind": "workspace.inventory"}]))
+            assert warnings == []
+        finally:
+            await relay.close()
+    asyncio.run(exercise())
+
+def test_backend_reconnect_does_not_restart_a_sync_that_is_building_its_baseline():
+    async def exercise():
+        runtime = DshRuntime.__new__(DshRuntime)
+        runtime._client = SimpleNamespace(connected=True)
+        runtime._connect_lock = asyncio.Lock()
+        runtime._stopping = False
+        runtime._sync_mode = "events"
+        relay = SimpleNamespace(baseline_complete=False, close=AsyncMock())
+        runtime._sync = relay
+        await runtime.resynchronize()
+        relay.close.assert_not_awaited()
+        assert runtime._sync is relay
+    asyncio.run(exercise())
+
+
+def test_reconnect_skips_a_runtime_that_is_not_running(monkeypatch):
+    from connector.server import runtime_sync as runtime_sync_module
+
+    errors = []
+    monkeypatch.setattr(runtime_sync_module.logger, "exception", lambda message, *args: errors.append(message))
+
+    async def exercise():
+        from connector.runtime_protocol import RuntimeUnavailableError
+
+        def unavailable(_runtime_id):
+            raise RuntimeUnavailableError("runtime instance 'dsh' is not running (status='starting')")
+
+        supervisor = SimpleNamespace(
+            runtimes={"dsh": object()},
+            resolve_runtime=unavailable,
+            entry=lambda _runtime_id: SimpleNamespace(status="starting"),
         )
-        relay = SyncRelay(Mock(), host, health=health, inventory_grace_seconds=30)
-        await relay.ingest_notifications(
-            [{"method": "session.inventory.complete", "params": {"complete": True}}]
-        )
-        assert health.announced is True
-        host.runtime_health_update.assert_awaited_with("running")
-
-    asyncio.run(run())
+        runner = RuntimeSyncRunner(None, supervisor, host(), dict, AsyncMock())
+        await runner.reconnect_event_runtimes()
+    asyncio.run(exercise())
+    # An expected state, not a failure with a stack trace.
+    assert errors == []
 
 
-def test_a_dead_connection_is_not_mistaken_for_readiness():
-    """A disconnected client is not usable, so the grace must not announce it."""
-    import asyncio
-
-    health = RelayHealth()
-    host = SimpleNamespace(
-        session_state_update=AsyncMock(),
-        runtime_health_update=AsyncMock(),
-    )
-    relay = SyncRelay(
-        SimpleNamespace(connected=False),
-        host,
-        health=health,
-        inventory_grace_seconds=0.05,
-    )
-
-    async def run() -> None:
-        relay.start()
-        await asyncio.sleep(0.2)
-        assert health.announced is False, "a dead connection stays unavailable"
-        announced_statuses = [
-            call.args[0] for call in host.runtime_health_update.await_args_list
+def test_snapshot_pages_and_aborts_from_another_capture_are_ignored():
+    async def exercise():
+        receiver = host()
+        relay = ready_relay(receiver)
+        await relay.begin_snapshot(SnapshotRequest(
+            captureId="new", subscriptionId="sub", sessionId="session",
+            meta={"externalSessionId": "native"}, throughSeq=3,
+        ))
+        with pytest.raises(ValueError, match="capture"):
+            await relay.add_snapshot_page(SnapshotPage(captureId="old", items=[item()]))
+        # A cancelled stream from the previous capture must not clear the new one.
+        await relay.abort_snapshot("old")
+        assert relay.snapshot is not None
+        assert relay.snapshot["captureId"] == "new"
+        with pytest.raises(ValueError, match="capture"):
+            await relay.commit_snapshot("old")
+        await relay.add_snapshot_page(SnapshotPage(captureId="new", items=[item()]))
+        result = await relay.commit_snapshot("new")
+        assert result.accepted is True
+        assert [n["method"] for n in receiver.publish_runtime_notifications.call_args.args[1]] == [
+            "session.meta.upsert", "timeline.sync",
         ]
-        assert "running" not in announced_statuses, "readiness is never claimed"
-        await relay.close()
 
-    asyncio.run(run())
+    asyncio.run(exercise())

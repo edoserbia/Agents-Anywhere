@@ -17,6 +17,7 @@ from connector.core.runtime_owner import (
     RuntimeLease,
 )
 from connector.logging import configure_connector_logging, install_rpc_log_sink
+from connector.mesh.local import LocalBridgeRuntime
 from connector.server.client import BackendRpcClient
 from connector.server.pairing import (
     poll_pairing,
@@ -185,11 +186,14 @@ async def _rpc(args: argparse.Namespace) -> None:
         level=log_level,
         remove_default_sink=True,
     )
+    bridge = LocalBridgeRuntime()
+    await bridge.start()
     server = await open_stdio_server(handlers)
     try:
         await server.serve_forever()
     finally:
         await controller.shutdown()
+        await bridge.stop()
         await log_sink.close()
 
 
@@ -246,9 +250,12 @@ async def _run_cli_connector(
     lease = lease or RuntimeLease(legacy_paths=[Path(config_path).with_name("connector-runtime.json")] if config_path else [])
     lease.claim(config)
     print(SHELL_LIFETIME_WARNING)
+    bridge = LocalBridgeRuntime()
+    await bridge.start()
     try:
         await BackendRpcClient(config).run_forever()
     finally:
+        await bridge.stop()
         lease.release()
 
 

@@ -6,15 +6,17 @@ import hashlib
 import json
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from typing import Any
 
 import httpx
 
+from connector.core.unicode import replace_lone_surrogates
 from connector.logging import logger
 from connector.server.auth import ConnectorAuthenticationError
 from connector.server.errors import ConnectorNetworkError
+from connector.server.runtime_rpc_payloads import server_payload_without_turn_data
 from connector.server.urls import api_v2_url
 
 # HTTP ingest owns explicit bulk sync and disconnected WebSocket fallback.
@@ -89,6 +91,12 @@ RESUMABLE_UPLOAD_MIN_BYTES = 512 * 1024
 
 # How much of a staged body travels per request.
 RESUMABLE_UPLOAD_CHUNK_BYTES = 256 * 1024
+
+# DSH snapshots arrive as pages of at most this size. The Server replaces the
+# timeline with the first page and appends the rest, so each request stays
+# small enough for a proxy and for resumable upload staging.
+SNAPSHOT_PAGE_BYTES = 8 * 1024 * 1024
+META_UPSERT = "session.meta.upsert"
 
 TIMELINE_SYNC = "timeline.sync"
 
@@ -326,6 +334,104 @@ class ConnectorIngestClient:
         await self.post_batch([
             self._admit(entry["method"], entry["params"]) for entry in notifications
         ])
+
+    async def ingest_snapshot(
+        self,
+        runtime: str,
+        runtime_id: str,
+        session_id: str,
+        meta: dict[str, Any],
+        items: Iterable[dict[str, Any]],
+        *,
+        on_progress: Callable[[int], Awaitable[None]] | None = None,
+        ordered: bool = True,
+        complete: bool = True,
+        trailing: Iterable[dict[str, Any]] = (),
+    ) -> None:
+        """Upload a DSH snapshot through the existing notification ingest path.
+
+        The bridge hands over one complete snapshot, potentially huge. The
+        Server's old protocol replaces the timeline on a complete ``timeline.sync``
+        and appends incomplete ones, so the snapshot is cut into ordered pages:
+        the first carries the session meta and ``complete: true``, later pages
+        only append. Every page is uploaded synchronously, so a rejection
+        reaches the caller and the session can be quarantined instead of
+        silently recording a baseline that never landed.
+        """
+        external_session_id = meta.get("externalSessionId")
+        meta_params = {
+            "sessionId": session_id,
+            "runtime": runtime,
+            "runtimeId": runtime_id,
+            "externalSessionId": external_session_id,
+            "title": meta.get("title"),
+            "cwd": meta.get("cwd"),
+            "lastActivityAt": meta.get("lastActivityAt"),
+            "metadata": meta.get("metadata") or {},
+        }
+        meta_notice = {
+            "method": META_UPSERT,
+            "params": {key: value for key, value in meta_params.items() if value is not None},
+        }
+        source = meta.get("sourceState")
+        source_notice = None
+        if isinstance(source, dict):
+            source_params = {
+                "sessionId": session_id,
+                "runtime": runtime,
+                "runtimeId": runtime_id,
+                "externalSessionId": external_session_id,
+                **source,
+                "observationOrigin": "event",
+            }
+            source_notice = {
+                "method": "session.source.updated",
+                "params": {key: value for key, value in source_params.items() if value is not None},
+            }
+
+        async def flush(page: list[dict[str, Any]], *, first: bool) -> None:
+            notices: list[dict[str, Any]] = []
+            if first:
+                notices.append(meta_notice)
+                if source_notice is not None:
+                    notices.append(source_notice)
+            notices.append({
+                "method": TIMELINE_SYNC,
+                "params": {
+                    "sessionId": session_id,
+                    "runtime": runtime,
+                    "runtimeId": runtime_id,
+                    "externalSessionId": external_session_id,
+                    "items": page,
+                    "complete": first and complete,
+                },
+            })
+            await self.ingest_notifications(notices)
+            if on_progress is not None:
+                await on_progress(sum(len(json.dumps(item, ensure_ascii=False).encode("utf-8")) for item in page))
+
+        page: list[dict[str, Any]] = []
+        page_bytes = 0
+        first = True
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("DSH snapshot item must be an object")  # noqa: TRY004
+            if item.get("type") in {"turn.start", "turn.end"}:
+                continue
+            item = replace_lone_surrogates(server_payload_without_turn_data(item))
+            encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if page and (page_bytes + len(encoded) > SNAPSHOT_PAGE_BYTES or len(page) >= 250):
+                await flush(page, first=first)
+                first = False
+                page = []
+                page_bytes = 0
+            page.append(item)
+            page_bytes += len(encoded)
+        if page or first:
+            await flush(page, first=first)
+        trailing_notices = list(trailing)
+        if trailing_notices:
+            await self.ingest_notifications(trailing_notices)
 
     async def submit_notifications(self, notifications: list[dict[str, Any]]) -> None:
         """Take responsibility for a batch without waiting for the upload.

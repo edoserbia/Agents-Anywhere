@@ -411,7 +411,7 @@ def _runtime(data: Mapping[str, Any]) -> str:
 
 def _mapping(value: Any, label: str) -> dict[str, Any]:
     if not isinstance(value, Mapping):
-        raise ValueError(f"DSH {label} must be an object")
+        raise ValueError(f"DSH {label} must be an object")  # noqa: TRY004
     return {str(key): item for key, item in value.items() if isinstance(key, str)}
 
 
@@ -421,7 +421,7 @@ def _dict(value: Any) -> dict[str, Any]:
 
 def _list(value: Any, label: str) -> list[Any]:
     if not isinstance(value, list):
-        raise ValueError(f"DSH {label} must be an array")
+        raise ValueError(f"DSH {label} must be an array")  # noqa: TRY004
     return value
 
 
@@ -449,5 +449,5 @@ def _boolean(value: Any, default: bool) -> bool:
     if value is None:
         return default
     if not isinstance(value, bool):
-        raise ValueError("DSH boolean field is invalid")
+        raise ValueError("DSH boolean field is invalid")  # noqa: TRY004
     return value
