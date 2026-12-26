@@ -244,3 +244,9 @@ v2.2.0 稳定线的 DSH MeshCall 桥接合入当前分支（未合并 `v3.0.0-be
   发布说明和 `SHA256SUMS.txt`）。
 - 测试：Connector 全量 1443 passed；Server 1059 passed / 18 skipped；Web 455
   passed；Desktop main 155 passed；Android release 与 macOS Universal 构建成功。
+
+## 2026-12-26 2.2.1 部署（DSH 回传与附件）
+
+- 生产只重建 `server-next`，不改数据库、Redis 或 Caddy；服务端备份和下载页旧版元数据保存在 `/root/backups/aa-before-2.2.1/`。
+- 更新 `/opt/agents-anywhere/web-static-2.2.1`，公网健康检查返回 `2.2.1`，就绪检查的数据库修订保持 `2.46`；校对公网 Web 首页、四个下载包的 SHA256 和 HTTP Range。
+- 无需更新 DSH NEXT 内置插件。DSH 所在工作机需要安装并重启新版 Desktop 或独立 Connector，移动端升级本身不能替代这一步。各端构建与端到端验证边界见 [2.2.1 发布说明](releases/2.2.1.md)。
