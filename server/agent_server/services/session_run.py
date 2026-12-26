@@ -35,7 +35,6 @@ from agent_server.core.models import (
     SessionSteerRequest,
     SessionView,
 )
-from agent_server.core.protocol import ProtocolCapabilitySet
 from agent_server.core.runtime_identity import (
     SessionRuntimeBindingError,
     resolve_session_runtime_binding,
@@ -53,6 +52,7 @@ from agent_server.services.device_runtimes import (
 )
 from agent_server.services.effective_capabilities import (
     derive_session_effective_capabilities,
+    read_runtime_capability_facts,
     read_session_capability_facts,
 )
 from agent_server.services.message_queue import (
@@ -218,7 +218,6 @@ class SessionRunService:
                 payload.runtime,
                 runtime_id,
                 RUNTIME_ATTACHMENT,
-                user_id=user_id,
                 attachment_media_types=[attachment.mediaType for attachment in payload.attachments],
             )
 
@@ -784,15 +783,25 @@ class SessionRunService:
         runtime_id: str,
         capability_id: str,
         *,
-        user_id: str,
         attachment_media_types: list[str] | None = None,
     ) -> None:
-        capability_set = ProtocolCapabilitySet.model_validate(
-            await self._store.get_protocol_capabilities(
-                connector_id,
-                user_id=user_id,
+        # The new-session composer reads live capabilities. Admission must use
+        # the same runtime facts, not an earlier Connector ingest snapshot.
+        try:
+            capability_set = await read_runtime_capability_facts(
+                self._manager, connector_id, runtime=runtime, runtime_id=runtime_id,
             )
-        )
+        except ConnectorOfflineError as exc:
+            raise SessionRunConflictError(str(exc)) from exc
+        except TimeoutError as exc:
+            raise SessionRunTimeoutError({
+                "code": "runtime_capabilities_timeout",
+                "message": "connector runtime capabilities request timed out",
+            }) from exc
+        except ConnectorRpcError as exc:
+            raise SessionRunUpstreamError(exc.message or exc.code) from exc
+        except ValueError as exc:
+            raise SessionRunUpstreamError(str(exc)) from exc
         capability = next(
             (
                 item

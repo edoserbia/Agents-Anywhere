@@ -576,7 +576,14 @@ def test_session_create_does_not_persist_external_session_permission_selection(t
     assert state.json()["state"]["selections"] == {}
 
 
-def test_session_create_and_start_preallocates_session_and_passes_selections(tmp_path):
+@pytest.mark.parametrize("live_available, mime_types, expected_status", [
+    (True, ["text/plain"], 200),
+    (False, ["text/plain"], 409),
+    (True, ["image/png"], 409),
+])
+def test_session_create_and_start_uses_live_attachment_capability(
+    tmp_path, live_available, mime_types, expected_status,
+):
     app = create_app(tmp_path / "test.sqlite3")
     client = TestClient(app)
     headers = auth_headers(client)
@@ -587,7 +594,8 @@ def test_session_create_and_start_preallocates_session_and_passes_selections(tmp
         app,
         connector_id,
         "codex",
-        "runtime.attachment",
+        # Cached facts disagree with the live runtime in both directions.
+        *(["runtime.attachment"] if expected_status != 200 else []),
         "catalog.model",
     )
 
@@ -605,9 +613,18 @@ def test_session_create_and_start_preallocates_session_and_passes_selections(tmp
             params: dict[str, Any],
             *,
             timeout: float = 30,
-        ) -> dict[str, str]:
+        ) -> dict[str, Any]:
             self.requests.append((method, params))
             assert requested_connector_id == connector_id
+            if method == "runtime.capabilities":
+                assert params == {"runtime": "codex", "runtimeId": "codex"}
+                return {"capabilitySet": {"revision": 2, "capabilities": [{
+                    "capabilityId": "runtime.attachment",
+                    "runtime": "codex",
+                    "runtimeId": "codex",
+                    "available": live_available,
+                    "metadata": {"allowedMimeTypes": mime_types},
+                }]}}
             return {
                 "sessionId": params["sessionId"],
                 "externalSessionId": "thr_create_and_start",
@@ -642,7 +659,14 @@ def test_session_create_and_start_preallocates_session_and_passes_selections(tmp
         },
     )
 
-    assert response.status_code == 200, response.text
+    assert response.status_code == expected_status, response.text
+    if expected_status != 200:
+        assert [method for method, _ in fake_rpc.requests] == ["runtime.capabilities"]
+        assert response.json()["detail"] == (
+            "attachment type is not supported by this runtime: text/plain" if live_available
+            else "runtime capability is unavailable: runtime.attachment"
+        )
+        return
     body = response.json()
     session = body["session"]
     response_attachment = body["attachments"][0]

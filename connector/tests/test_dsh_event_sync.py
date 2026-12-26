@@ -46,6 +46,33 @@ def host():
     return receiver
 
 
+@pytest.mark.parametrize("durable", [False, True])
+def test_native_plan_observation_does_not_interrupt_timeline_or_turn_completion(durable):
+    async def exercise():
+        receiver = host()
+        receiver.timeline_item_upsert = AsyncMock()
+        receiver.session_turn_ended = AsyncMock()
+        relay = ready_relay(receiver, durable=durable)
+        try:
+            observation = {"method": "planning.observed", "params": {
+                "sessionId": "session", "externalSessionId": "native", "kind": "mode", "mode": "unknown",
+            }}
+            upsert = {"method": "timeline.itemUpsert", "params": {"sessionId": "session", "item": item()}}
+            ended = {"method": "session.turnEnded", "params": {"sessionId": "session", "turnId": "turn"}}
+            await ingest(relay, {"kind": "notifications", "notifications": [observation, upsert]})
+            await ingest(relay, {"kind": "notifications", "notifications": [ended]})
+            assert relay.expected_batch == 3
+            if durable:
+                assert [call.args[1] for call in receiver.publish_runtime_notifications.await_args_list] == [[upsert], [ended]]
+            else:
+                receiver.timeline_item_upsert.assert_awaited_once()
+                receiver.session_turn_ended.assert_awaited_once()
+                receiver.publish_runtime_notifications.assert_not_awaited()
+        finally:
+            await relay.close()
+    asyncio.run(exercise())
+
+
 def test_snapshot_replacement_waits_for_complete_capture_and_preserves_empty_snapshot():
     async def exercise():
         receiver = host()

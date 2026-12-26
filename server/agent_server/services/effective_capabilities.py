@@ -88,9 +88,28 @@ async def read_session_capability_facts(
     }
     if session.externalSessionId:
         params["externalSessionId"] = session.externalSessionId
-    result = await manager.request(
-        session.connectorId, "session.capabilities", params, timeout=10,
+    return await _read_capability_facts(manager, session.connectorId, "session.capabilities", params)
+
+
+async def read_runtime_capability_facts(
+    manager: ConnectorRpcManager,
+    connector_id: str,
+    *,
+    runtime: str,
+    runtime_id: str,
+) -> ProtocolCapabilitySet:
+    return await _read_capability_facts(
+        manager, connector_id, "runtime.capabilities", {"runtime": runtime, "runtimeId": runtime_id},
     )
+
+
+async def _read_capability_facts(
+    manager: ConnectorRpcManager,
+    connector_id: str,
+    method: str,
+    params: dict[str, Any],
+) -> ProtocolCapabilitySet:
+    result = await manager.request(connector_id, method, params, timeout=10)
     if not isinstance(result, dict) or not isinstance(result.get("capabilitySet"), dict):
         raise ValueError("connector did not return a capability set")
     try:

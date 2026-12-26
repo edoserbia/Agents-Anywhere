@@ -256,6 +256,11 @@ class SyncRelay:
                 notice = self.unquarantined(raw)
                 if notice is None:
                     continue
+                if notice.get("method") == "planning.observed" and isinstance(notice.get("params"), dict):
+                    # Projection 3 can include native Plan observations. This
+                    # Connector has no Plan consumer; do not abort the feed or
+                    # interrupt the surrounding durable timeline writes.
+                    continue
                 if self.durable_checkpoints and notice.get("method") in _DURABLE_NOTIFICATIONS:
                     params = notice.get("params")
                     if not isinstance(params, dict):
