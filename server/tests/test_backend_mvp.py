@@ -5838,11 +5838,25 @@ def test_running_dsh_steer_is_routed_by_capability(tmp_path):
     assert params["externalSessionId"] == f"dsh_{connector_id}_demo"
 
 
-def test_dsh_attachment_without_capability_never_calls_connector(tmp_path):
+@pytest.mark.parametrize("live_available", [True, False])
+def test_dsh_attachment_admission_reads_live_runtime_before_starting(tmp_path, live_available):
     client = make_client(tmp_path)
     connector_id, _, session_id, headers = create_connector_and_session(client, runtime="dsh")
     session = asyncio.run(client.app.state.store.get_session(session_id))
-    fake_rpc = FakeLocalRpc()
+    class DshRpc(FakeLocalRpc):
+        async def request(self, connector_id, method, params, *, timeout=30):
+            if method == "runtime.capabilities":
+                self.requests.append((connector_id, method, params, timeout))
+                return {"capabilitySet": {"revision": 1, "capabilities": [{
+                    "capabilityId": "runtime.attachment", "runtime": "dsh",
+                    "runtimeId": session.runtimeId, "available": live_available,
+                }]}}
+            if method == "session.create":
+                self.requests.append((connector_id, method, params, timeout))
+                return {"sessionId": params["sessionId"], "externalSessionId": "dsh_created"}
+            return await super().request(connector_id, method, params, timeout=timeout)
+
+    fake_rpc = DshRpc()
     client.app.state.rpc = fake_rpc
 
     response = client.post(
@@ -5854,6 +5868,7 @@ def test_dsh_attachment_without_capability_never_calls_connector(tmp_path):
             "projectId": session.projectId,
             "runtime": "dsh",
             "content": "read this",
+            "clientMessageId": "cm_dsh_attachment",
             "attachments": [
                 {
                     "fileId": "file-inline",
@@ -5866,8 +5881,16 @@ def test_dsh_attachment_without_capability_never_calls_connector(tmp_path):
         },
     )
 
-    assert response.status_code == 409
-    assert fake_rpc.requests == []
+    assert [params for _, method, params, _ in fake_rpc.requests if method == "runtime.capabilities"] == [
+        {"runtime": "dsh", "runtimeId": session.runtimeId},
+    ]
+    starts = [params for _, method, params, _ in fake_rpc.requests if method == "session.create"]
+    if live_available:
+        assert response.status_code == 200, response.text
+        assert len(starts) == 1 and starts[0]["attachments"][0]["mediaType"] == "text/plain"
+    else:
+        assert response.status_code == 409, response.text
+        assert starts == []
 
 
 def test_steer_rejects_idle_session_and_turn_overrides(tmp_path):
