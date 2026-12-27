@@ -562,3 +562,19 @@ class RuntimeUnavailableError(RuntimeProtocolError):
 class RuntimeUpstreamError(RuntimeProtocolError):
     code = "runtime_upstream_error"
 ```
+
+## Pi Agent (`pi`)
+
+Pi Agent is a local CLI provider using Pi's JSONL RPC (Pi 1.12.0 or later).
+The runtime instance uses `executablePath` (optional, defaults to `pi` on the
+Connector's PATH). Pi owns model authentication and settings; credentials are
+never a Runtime Control config value. Model selections are scoped to the
+Pi provider/model pair and optionally a model-supported thinking level.
+
+Agents Anywhere creates and resumes its own persistent Pi sessions in the same
+workspace. An accepted Pi `prompt` is not a completed turn. The Connector
+streams assistant text, reasoning and tool events, and emits the platform's
+terminal turn event on Pi `agent_settled`, including failure and cancellation.
+A Connector restart interrupts a live run rather than submitting it again.
+Standalone Pi session import, attachments, queued messages, extension dialogs,
+and remote approval aren't advertised by this adapter.

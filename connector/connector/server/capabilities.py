@@ -9,6 +9,7 @@ KNOWN_RUNTIME_CAPABILITY_IDS = {
     "opencode",
     "acp",
     "openscience",
+    "pi",
 }
 
 _RUNTIME_CAPABILITY_MAP: tuple[tuple[str, str], ...] = (

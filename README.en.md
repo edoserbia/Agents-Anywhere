@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://www.agents-anywhere.com/en"><img src="docs/images/readme-hero-en.webp" alt="Agents Anywhere: an agent workbench across your devices. Supports Codex, Claude Code and DeepSeek Harness, with more agents coming soon." width="100%"></a>
+  <a href="https://www.agents-anywhere.com/en"><img src="docs/images/readme-hero-en.webp" alt="Agents Anywhere: an agent workbench across your devices. Supports Codex, Claude Code, DeepSeek Harness and Pi Agent." width="100%"></a>
 </p>
 
 <p align="center">
@@ -21,7 +21,9 @@
   <a href="docker/README.md"><img src="https://img.shields.io/badge/self--hosted-Docker-222222?style=flat" alt="Self-host with Docker"></a>
 </p>
 
-**Agents Anywhere** is an open-source agent workbench across your devices. Connect a work machine running **Codex, Claude Code or DeepSeek Harness**, then view sessions, respond to requests, manage files and use terminals from desktop, mobile and Web. Agents execute tasks on the connected work machine.
+**Agents Anywhere** is an open-source agent workbench across your devices. Connect a work machine running **Codex, Claude Code, DeepSeek Harness or Pi Agent**, then view sessions, respond to requests, manage files and use terminals from desktop, mobile and Web. Agents execute tasks on the connected work machine.
+
+**Pi Agent:** See the [Pi setup guide](docs/pi-agent.md) and the [2.3.0 download page](https://closex.cc/download/).
 
 ## Downloads and access
 

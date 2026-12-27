@@ -3,6 +3,7 @@ import argparse
 import html
 import pathlib
 import re
+from urllib.parse import urlsplit
 
 parser = argparse.ArgumentParser(description="Generate a download page for uploaded platforms only.")
 parser.add_argument("version")
@@ -10,6 +11,7 @@ parser.add_argument("server_url")
 parser.add_argument("output_dir")
 parser.add_argument("--platforms", default="mac,win,linux,connector,android")
 parser.add_argument("--android-apk-name", help="Published APK basename (defaults to the legacy debug APK name)")
+parser.add_argument("--linux-mirror", help="HTTPS base URL with agents-anywhere-<version>-x86_64.deb and .AppImage")
 args = parser.parse_args()
 version, server_url, output_dir = args.version, args.server_url, args.output_dir
 android_apk_name = args.android_apk_name or f"agents-anywhere-{version}-debug.apk"
@@ -18,6 +20,12 @@ if pathlib.Path(android_apk_name).name != android_apk_name or not android_apk_na
 platforms = set(args.platforms.split(","))
 if not platforms or not platforms <= {"mac", "win", "linux", "connector", "android"}:
     parser.error("--platforms must be a comma-separated list of mac,win,linux,connector,android")
+linux_prefix = f"Agents%20Anywhere-{version}-x86_64"
+if args.linux_mirror:
+    mirror = urlsplit(args.linux_mirror)
+    if mirror.scheme != "https" or not mirror.hostname or mirror.query or mirror.fragment or mirror.username:
+        parser.error("--linux-mirror must be an HTTPS base URL without credentials, query or fragment")
+    linux_prefix = html.escape(f"{args.linux_mirror.rstrip('/')}/agents-anywhere-{version}-x86_64", quote=True)
 root = pathlib.Path(__file__).resolve().parents[1]
 notes_dir = root / "docs" / "releases"
 
@@ -48,7 +56,7 @@ for path in release_files:
 cards = {
     'mac': f'''<div class="card"><h2>macOS 桌面客户端（Universal）</h2><p>支持 Apple Silicon 与 Intel。</p><a class="btn" href="Agents%20Anywhere-{version}-universal.dmg" download>下载 DMG</a></div>''',
     'win': f'''<div class="card"><h2>Windows 桌面客户端</h2><p>Windows 安装程序。</p><a class="btn" href="Agents%20Anywhere-{version}-x64.exe" download>下载 EXE</a></div>''',
-    'linux': f'''<div class="card"><h2>Linux 桌面客户端</h2><p>Ubuntu / Debian 推荐安装包；其他发行版可使用便携版。</p><a class="btn" href="Agents%20Anywhere-{version}-x86_64.deb" download>下载 DEB</a><a class="btn" href="Agents%20Anywhere-{version}-x86_64.AppImage" download>下载 AppImage</a></div>''',
+    'linux': f'''<div class="card"><h2>Linux 桌面客户端</h2><p>Ubuntu / Debian 推荐安装包；其他发行版可使用便携版。</p><a class="btn" href="{linux_prefix}.deb" download>下载 DEB</a><a class="btn" href="{linux_prefix}.AppImage" download>下载 AppImage</a></div>''',
     'connector': f'''<div class="card"><h2>Linux 命令行 Connector</h2><p>无桌面或远程 Linux 设备使用。下载后解压并运行 <code>install.sh</code>，再执行 <code>anywhere-cli pair</code>。</p><a class="btn" href="Agents%20Anywhere-Connector-{version}-linux-x86_64.tar.gz" download>下载 Connector</a></div>''',
     'android': f'''<div class="card"><h2>Android 客户端（APK）</h2><p>可直接安装的 APK。</p><a class="btn" href="{html.escape(android_apk_name, quote=True)}" download>下载 APK</a></div>''',
 }

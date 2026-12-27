@@ -741,6 +741,7 @@ def test_openscience_is_the_fourth_default_provider() -> None:
         "claude",
         "dsh",
         "openscience",
+        "pi",
     ]
 
 
