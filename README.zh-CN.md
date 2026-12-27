@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/2.0.3.md"><img src="https://img.shields.io/badge/release-2.0.3-222222?style=flat" alt="Release 2.0.3"></a>
+  <a href="docs/releases/2.3.0.md"><img src="https://img.shields.io/badge/release-2.3.0-222222?style=flat" alt="Release 2.3.0"></a>
   <a href="#开源许可"><img src="https://img.shields.io/badge/license-MIT-222222?style=flat" alt="MIT"></a>
   <a href="docker/README.md"><img src="https://img.shields.io/badge/self--hosted-Docker-222222?style=flat" alt="Self-host with Docker"></a>
 </p>
@@ -33,27 +33,27 @@
 
 | 平台 | 获取客户端 |
 | --- | --- |
-| **macOS** | [Universal DMG · 2.0.29](https://modelscope.cn/models/t4wefan/deepseek-harness-desktop/resolve/master/Agents%20Anywhere-2.0.3-universal.dmg) |
-| **Windows** | [x64 安装包 · 2.0.29](https://modelscope.cn/models/t4wefan/deepseek-harness-desktop/resolve/master/Agents%20Anywhere%20Setup%202.0.3.exe) |
+| **macOS** | [Universal DMG · 2.3.0](https://closex.cc/download/Agents%20Anywhere-2.3.0-universal.dmg) |
+| **Windows** | [x64 安装包 · 2.3.0](https://closex.cc/download/Agents%20Anywhere-2.3.0-x64.exe) |
 | **iOS / iPadOS** | [在 App Store 下载](https://apps.apple.com/cn/app/agents-anywhere/id6787125178) · [加入 TestFlight](https://testflight.apple.com/join/GKGaut99) |
-| **Android** | [APK · 2.0.3](https://modelscope.cn/models/t4wefan/deepseek-harness-desktop/resolve/master/agents-anywhere-2.0.3-release.apk) |
+| **Android** | [APK · 2.3.0](https://closex.cc/download/agents-anywhere-2.3.0.apk) |
 | **Web** | [立即打开 Web](https://web.agents-anywhere.com) |
-| **Linux / headless** | [运行 Connector CLI](connector/README.md) |
+| **Linux / headless** | [AppImage、DEB 与 Connector CLI](https://closex.cc/download/) |
 
 更多平台说明见[官网下载页](https://www.agents-anywhere.com/download)。旧版部署升级前请阅读[升级指南](docs/upgrading.md)。
 
 <details>
 <summary>平台要求、安装包与更新说明</summary>
 
-- macOS：Apple Silicon / Intel 通用，已签名、公证；需要 macOS 12 及以上。
+- macOS：Apple Silicon / Intel 通用；需要 macOS 12 及以上。
 - Windows：x64 桌面工作台，含本机 Connector；当前安装包未做代码签名。
 - Android：Android 8.0 及以上。
 - iOS / iPadOS：在 App Store 下载安装；也可以通过 TestFlight 安装测试版，以邀请页显示的可用状态为准。
 - Linux / headless：运行 Connector 接入工作设备，通过其他客户端操作。
 
-macOS、Windows 和 Android 的下载文件均为 **Agents Anywhere** 安装包，托管在 ModelScope 的 `t4wefan/deepseek-harness-desktop` 仓库中，同样的文件也发布在 GitHub 的 [v2.0.3 Release](https://github.com/anywhere-labs/Agents-Anywhere/releases/tag/v2.0.3)。历史 GitHub Releases 中的 0.1.x 安装包不作为 2.0 下载入口。当前发布客户端的应用内更新地址仍是占位配置，请通过上面的链接手动下载。
+当前维护版本和 SHA256 校验和见 [2.3.0 下载页](https://closex.cc/download/)。2.3.0 macOS 包未公证，Windows 包未签名；iOS 本次未发新包。
 
-`main` 是当前开发主线。源码中的新修复不一定已进入上面的 2.0.3 安装包；各端的 PATCH 版本独立发布，数据库 schema revision 单独编号，见[版本号规则](docs/versioning.md)。发布范围见 [2.0.3 发布说明](docs/releases/2.0.3.md)。
+各端的 PATCH 版本独立发布，数据库 schema revision 单独编号，见[版本号规则](docs/versioning.md)。发布范围见 [2.3.0 发布说明](docs/releases/2.3.0.md)。
 
 </details>
 

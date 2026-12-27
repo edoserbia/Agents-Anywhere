@@ -5,7 +5,7 @@
 | 目标 | 文档 |
 | --- | --- |
 | 安装客户端、登录、连接设备 | [安装与首次使用](getting-started.md) |
-| 查看 2.0.3 安装包和发布边界 | [2.0.3 发布说明](releases/2.0.3.md)；历史版本见 [2.0.0](releases/2.0.0.md) |
+| 查看 2.3.0 安装包和发布边界 | [2.3.0 发布说明](releases/2.3.0.md)；历史版本见 [2.0.0](releases/2.0.0.md) |
 | 部署自己的服务 | [Docker](../docker/README.md)、[Server](../server/README.md) |
 | 升级已有部署或从 v1 迁移 | [升级指南](upgrading.md) |
 | 查看生产主机、工作设备与定向发布 | [部署主机](deployment-hosts.md)、[2.1.2 发布说明](releases/2.1.2.md) |
@@ -19,6 +19,6 @@
 | Runtime 和本机协议 | [Runtime protocol](runtime-protocol/README.md)、[本机协议](../contracts/local-machine/2.0/README.md)、[Codex IPC 接管](codex-ipc-takeover.md) |
 | Codex 会话报错 | [写锁与断线恢复](codex-session-recovery.md) |
 
-当前产品版本为 2.0，开发主线为 `main`。API 路径使用 `/api/v2`，数据库修订号独立管理，版本号含义见[版本号规则](versioning.md)。已发布安装包的功能范围见发布说明。
+当前产品版本为 2.3，开发主线为 `main`。API 路径使用 `/api/v2`，数据库修订号独立管理，版本号含义见[版本号规则](versioning.md)。已发布安装包的功能范围见发布说明。
 
 `docs/migrations/main-to-v2/` 保留早期迁移设计与历史基线。其旧版本号、移动端完成度和 Redis 策略不能替代当前升级指南。带 proposal、plan、target、gap 的文档描述设计或特定时间点的差距，使用前应与源码和契约核对。
