@@ -10,22 +10,38 @@ parser.add_argument("version")
 parser.add_argument("server_url")
 parser.add_argument("output_dir")
 parser.add_argument("--platforms", default="mac,win,linux,connector,android")
+parser.add_argument("--android-version", help="Published Android version if different from this release")
 parser.add_argument("--android-apk-name", help="Published APK basename (defaults to the legacy debug APK name)")
+parser.add_argument("--desktop-mirror", help="HTTPS base URL hosting all desktop assets as lowercase agents-anywhere-* filenames")
 parser.add_argument("--linux-mirror", help="HTTPS base URL with agents-anywhere-<version>-x86_64.deb and .AppImage")
 args = parser.parse_args()
 version, server_url, output_dir = args.version, args.server_url, args.output_dir
-android_apk_name = args.android_apk_name or f"agents-anywhere-{version}-debug.apk"
+android_version = args.android_version or version
+if not re.fullmatch(r"\d+\.\d+\.\d+", android_version):
+    parser.error("--android-version must be a semantic release version (e.g. 2.3.0)")
+android_apk_name = args.android_apk_name or f"agents-anywhere-{android_version}-debug.apk"
 if pathlib.Path(android_apk_name).name != android_apk_name or not android_apk_name.endswith(".apk"):
     parser.error("--android-apk-name must be an APK basename")
 platforms = set(args.platforms.split(","))
 if not platforms or not platforms <= {"mac", "win", "linux", "connector", "android"}:
     parser.error("--platforms must be a comma-separated list of mac,win,linux,connector,android")
+def mirror_base(value: str, flag: str) -> str:
+    mirror = urlsplit(value)
+    if mirror.scheme != "https" or not mirror.hostname or mirror.query or mirror.fragment or mirror.username is not None:
+        parser.error(f"{flag} must be an HTTPS base URL without credentials, query or fragment")
+    return html.escape(value.rstrip("/"), quote=True)
+
+
+desktop_base = mirror_base(args.desktop_mirror, "--desktop-mirror") if args.desktop_mirror else None
+linux_base = mirror_base(args.linux_mirror, "--linux-mirror") if args.linux_mirror else desktop_base
+mac_file = f"Agents%20Anywhere-{version}-universal.dmg"
+win_file = f"Agents%20Anywhere-{version}-x64.exe"
+if desktop_base:
+    mac_file = f"{desktop_base}/agents-anywhere-{version}-universal.dmg"
+    win_file = f"{desktop_base}/agents-anywhere-{version}-x64.exe"
 linux_prefix = f"Agents%20Anywhere-{version}-x86_64"
-if args.linux_mirror:
-    mirror = urlsplit(args.linux_mirror)
-    if mirror.scheme != "https" or not mirror.hostname or mirror.query or mirror.fragment or mirror.username:
-        parser.error("--linux-mirror must be an HTTPS base URL without credentials, query or fragment")
-    linux_prefix = html.escape(f"{args.linux_mirror.rstrip('/')}/agents-anywhere-{version}-x86_64", quote=True)
+if linux_base:
+    linux_prefix = f"{linux_base}/agents-anywhere-{version}-x86_64"
 root = pathlib.Path(__file__).resolve().parents[1]
 notes_dir = root / "docs" / "releases"
 
@@ -54,11 +70,11 @@ for path in release_files:
     history.append(f'<section class="release"><h2>版本 {html.escape(release_version)}</h2>{markdown_body(path)}</section>')
 
 cards = {
-    'mac': f'''<div class="card"><h2>macOS 桌面客户端（Universal）</h2><p>支持 Apple Silicon 与 Intel。</p><a class="btn" href="Agents%20Anywhere-{version}-universal.dmg" download>下载 DMG</a></div>''',
-    'win': f'''<div class="card"><h2>Windows 桌面客户端</h2><p>Windows 安装程序。</p><a class="btn" href="Agents%20Anywhere-{version}-x64.exe" download>下载 EXE</a></div>''',
+    'mac': f'''<div class="card"><h2>macOS 桌面客户端（Universal）</h2><p>支持 Apple Silicon 与 Intel。</p><a class="btn" href="{mac_file}" download>下载 DMG</a></div>''',
+    'win': f'''<div class="card"><h2>Windows 桌面客户端</h2><p>Windows 安装程序。</p><a class="btn" href="{win_file}" download>下载 EXE</a></div>''',
     'linux': f'''<div class="card"><h2>Linux 桌面客户端</h2><p>Ubuntu / Debian 推荐安装包；其他发行版可使用便携版。</p><a class="btn" href="{linux_prefix}.deb" download>下载 DEB</a><a class="btn" href="{linux_prefix}.AppImage" download>下载 AppImage</a></div>''',
     'connector': f'''<div class="card"><h2>Linux 命令行 Connector</h2><p>无桌面或远程 Linux 设备使用。下载后解压并运行 <code>install.sh</code>，再执行 <code>anywhere-cli pair</code>。</p><a class="btn" href="Agents%20Anywhere-Connector-{version}-linux-x86_64.tar.gz" download>下载 Connector</a></div>''',
-    'android': f'''<div class="card"><h2>Android 客户端（APK）</h2><p>可直接安装的 APK。</p><a class="btn" href="{html.escape(android_apk_name, quote=True)}" download>下载 APK</a></div>''',
+    'android': f'''<div class="card"><h2>Android 客户端（APK）</h2><p>版本 {android_version}，可直接安装的 APK。</p><a class="btn" href="{html.escape(android_apk_name, quote=True)}" download>下载 APK</a></div>''',
 }
 
 page = f'''<!doctype html>

@@ -83,3 +83,20 @@ def test_linux_mirror_rejects_non_https_urls(tmp_path):
     result = generate(tmp_path, "--linux-mirror", "javascript:alert(1)")
     assert result.returncode != 0
     assert not (tmp_path / "index.html").exists()
+
+
+def test_desktop_mirror_with_unchanged_android_version(tmp_path):
+    mirror = "https://github.com/example/downloads/releases/download/v2.1.1"
+    result = generate(tmp_path, "--desktop-mirror", mirror, "--android-version", "2.1.0",
+                      "--android-apk-name", "agents-anywhere-2.1.0.apk")
+    assert result.returncode == 0, result.stderr
+    page = (tmp_path / "index.html").read_text()
+    links = Links()
+    links.feed(page)
+    assert f"{mirror}/agents-anywhere-2.1.1-universal.dmg" in links.hrefs
+    assert f"{mirror}/agents-anywhere-2.1.1-x64.exe" in links.hrefs
+    assert f"{mirror}/agents-anywhere-2.1.1-x86_64.deb" in links.hrefs
+    assert f"{mirror}/agents-anywhere-2.1.1-x86_64.AppImage" in links.hrefs
+    assert "Agents%20Anywhere-Connector-2.1.1-linux-x86_64.tar.gz" in links.hrefs
+    assert "agents-anywhere-2.1.0.apk" in links.hrefs
+    assert "版本 2.1.0，可直接安装" in page

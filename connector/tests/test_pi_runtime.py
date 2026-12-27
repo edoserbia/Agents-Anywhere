@@ -180,3 +180,72 @@ def test_waits_for_settled_resume_binding_and_cancel(
         await resumed.stop()
 
     asyncio.run(run())
+
+
+def test_model_wait_retry_and_provider_failure_are_visible_without_leaking_errors() -> (
+    None
+):
+    timeline = TurnTimeline("sess", "native", "turn", 0)
+    timeline.accept({"type": "turn_start"})
+    (waiting,) = timeline.drain()
+    assert waiting.type == "tool" and waiting.status == "running"
+    secret = "https://host.invalid/?key=fake-private-value"
+    timeline.accept(
+        {
+            "type": "message_start",
+            "message": {"role": "assistant", "stopReason": "error"},
+        }
+    )
+    timeline.accept(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": f"ECONNRESET {secret}",
+            },
+        }
+    )
+    timeline.accept(
+        {
+            "type": "auto_retry_start",
+            "attempt": 1,
+            "maxAttempts": 3,
+            "errorMessage": f"ECONNRESET {secret}",
+        }
+    )
+    failed, retry = timeline.drain()
+    assert failed.id == waiting.id and failed.status == "failed"
+    assert retry.status == "running" and "1/3" in retry.content["title"]
+    assert "Check the network or proxy" in retry.content["output"]
+    timeline.accept({"type": "auto_retry_end", "success": False})
+    timeline.finish("failed")
+    retry_end, error = timeline.drain()
+    assert retry_end.id == retry.id and retry_end.status == "failed"
+    assert error.type == "system" and error.content["kind"] == "error"
+    assert secret not in repr((failed, retry, retry_end, error))
+
+
+def test_tool_keeps_running_identity_and_partial_output() -> None:
+    timeline = TurnTimeline("sess", "native", "turn", 0)
+    base = {"toolCallId": "call", "toolName": "bash"}
+    timeline.accept(
+        {**base, "type": "tool_execution_start", "args": {"command": "echo check"}}
+    )
+    (running,) = timeline.drain()
+    assert running.status == "running"
+    timeline.accept(
+        {
+            **base,
+            "type": "tool_execution_update",
+            "partialResult": {"content": [{"type": "text", "text": "check"}]},
+        }
+    )
+    (partial,) = timeline.drain()
+    timeline.accept({**base, "type": "tool_execution_end", "result": {"content": []}})
+    (final,) = timeline.drain()
+    assert final.id == partial.id == running.id
+    assert final.order_seq == partial.order_seq == running.order_seq
+    assert final.revision > partial.revision > running.revision
+    assert final.content["output"] == "check"
+    assert final.content["command"] == "echo check" and final.status == "done"

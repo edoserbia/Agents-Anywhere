@@ -1,0 +1,21 @@
+:root { color-scheme: light dark; font: 16px/1.55 system-ui, sans-serif; --line: color-mix(in srgb, currentColor 20%, transparent); }
+body { margin: 0; background: Canvas; color: CanvasText; }
+main { max-width: 52rem; margin: auto; padding: 1.75rem 1.25rem 0; }
+header { padding-bottom: 1rem; border-bottom: 1px solid var(--line); }
+h1 { margin: 0.1rem 0; font-size: 2.2rem; }
+p { margin: 0.3rem 0; overflow-wrap: anywhere; }
+.label, .actions span, #status, #workspace { font-size: 0.87rem; }
+#conversation { display: grid; gap: 0.75rem; padding-block: 1rem; min-height: 12rem; }
+article, details { padding: 0.6rem 0.85rem; border: 1px solid var(--line); border-radius: 0.65rem; min-width: 0; }
+article[data-role="user"] { justify-self: end; max-width: 90%; background: color-mix(in srgb, Highlight 12%, Canvas); }
+summary { cursor: pointer; overflow-wrap: anywhere; }
+details details { margin-top: 0.5rem; }
+pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.35rem 0; }
+[hidden] { display: none !important; }
+form { position: sticky; bottom: 0; background: Canvas; padding: 0.75rem 0; border-top: 1px solid var(--line); }
+textarea { margin: 0.35rem 0; display: block; box-sizing: border-box; width: 100%; padding: 0.5rem; border: 1px solid var(--line); border-radius: 0.55rem; font: inherit; }
+.actions { display: flex; align-items: center; justify-content: end; gap: 0.5rem; }
+.actions span { margin-right: auto; }
+button { padding: 0.45rem 0.8rem; border: 1px solid var(--line); border-radius: 0.5rem; font: inherit; cursor: pointer; }
+#send:not(:disabled) { color: HighlightText; background: Highlight; }
+button:disabled { cursor: default; }

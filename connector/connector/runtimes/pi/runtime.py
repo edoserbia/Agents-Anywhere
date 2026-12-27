@@ -37,7 +37,7 @@ from connector.runtimes.pi.catalog import (
     selection_id,
 )
 from connector.runtimes.pi.rpc import PiRpc
-from connector.runtimes.pi.timeline import ORDER_RANGE, TurnTimeline
+from connector.runtimes.pi.timeline import ORDER_RANGE, RUN_FAILED, TurnTimeline
 
 RUNTIME = "pi"
 CATALOG_TTL = 30
@@ -45,7 +45,7 @@ FLUSH_INTERVAL = 0.15
 MAX_ACTIVE = 8
 ERROR = {
     "code": "pi_run_failed",
-    "message": "Pi did not complete the run. Check the model, credentials and network on the work device.",
+    "message": RUN_FAILED,
 }
 
 
@@ -213,7 +213,9 @@ class PiRuntime(AgentRuntime):
             RUNTIME,
             status,
             selections=row.get("selections", {}),
-            error=ERROR if status == "error" else None,
+            error={**ERROR, "message": row.get("failure", RUN_FAILED)}
+            if status == "error"
+            else None,
             metadata={
                 "modelProvider": row.get("provider"),
                 "modelId": row.get("model"),
@@ -375,12 +377,12 @@ class PiRuntime(AgentRuntime):
                 cwd=row["cwd"],
                 ordering_time=datetime.now(UTC).isoformat(),
             )
-            await self._publish(session_id)
             if self._stopping:
                 raise RuntimeUnavailableError("Pi runtime is stopping")
             result = await rpc.call("prompt", message=content)
             if result.get("disposition") != "started":
                 raise RuntimeUpstreamError("Pi did not start a run for this prompt")
+            await self._publish(session_id)
             if self._stopping:
                 await self._cancel(run)
                 raise RuntimeUnavailableError("Pi runtime is stopping")
@@ -532,6 +534,8 @@ class PiRuntime(AgentRuntime):
                 await self._flush(timeline)
                 row["hadTranscript"] = Path(row["sessionFile"]).is_file()
                 row["status"] = "error" if outcome == "failed" else "idle"
+                if outcome == "failed":
+                    row["failure"] = timeline.failure
                 await self._save()
                 await self._publish(session_id)
                 await self._turn_ended(session_id, outcome)
