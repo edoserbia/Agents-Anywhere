@@ -49,14 +49,6 @@ def main(argv: list[str] | None = None) -> None:
             asyncio.run(_start(args))
         elif args.command == "rpc":
             asyncio.run(_rpc(args))
-        elif args.command == "pi-web":
-            from connector.runtime_protocol import RuntimeProtocolError
-            from connector.runtimes.pi.web import run_browser
-
-            try:
-                asyncio.run(run_browser(args))
-            except (OSError, RuntimeProtocolError) as exc:
-                raise CliError(str(exc)) from None
         else:
             parser.print_help()
     except CliError as exc:
@@ -94,7 +86,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="anywhere-cli", description="Agent Server Codex connector CLI"
     )
     subparsers = parser.add_subparsers(
-        dest="command", metavar="{start,pair,configure,rpc,pi-web}"
+        dest="command", metavar="{start,pair,configure,rpc}"
     )
 
     start = subparsers.add_parser("start", help="start the connector")
@@ -123,25 +115,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_config_args(rpc)
     _add_debug_arg(rpc)
-
-    pi_web = subparsers.add_parser(
-        "pi-web", help="open a local browser conversation with Pi Agent"
-    )
-    pi_web.add_argument(
-        "--workspace", default=str(Path.cwd()), help="trusted local working directory"
-    )
-    pi_web.add_argument(
-        "--executable-path", default="", help="absolute path to the Pi CLI"
-    )
-    pi_web.add_argument(
-        "--port", type=int, default=18766, help="loopback port (default: 18766)"
-    )
-    pi_web.add_argument(
-        "--no-open", action="store_true", help="do not open the default browser"
-    )
-    pi_web.add_argument(
-        "--url-file", help="write the private access URL to a new mode-0600 file"
-    )
     return parser
 
 
