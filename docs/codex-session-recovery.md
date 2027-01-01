@@ -37,6 +37,14 @@ thread 时，两条通道都不存在，时间线会一直停在上一次成功�
 耗时)`），并且运行中读到的快照一律以 `complete=false` 发布，不会覆盖完整快照。有 IPC
 follower 的会话不参与。这条路径只解决“读”，不解除写锁互斥：写入仍需要持有者释放会话。
 
+## Codex goal 自动续跑时无法停止
+
+Codex 的 goal 可以在上一轮结束后自行启动新 turn，不需要 AA 发送新消息。
+对于 Connector 自己持有的会话，AA 跟踪这些 turn 的开始、输出和结束事件；点击停止时，
+AA 会尝试先暂停该会话的 active goal，再向原生 Codex 中断当前 turn。停止不清除 goal
+或历史，也不重启共享 app-server。收到终止状态后，可以继续发送普通消息；恢复 goal
+需另行操作。由其他 Codex 进程持有且未通过 IPC 跟随的会话仍然只读，须从原 owner 停止。
+
 ## 写锁冲突点名占用者
 
 `thread/resume` 报 `already has an active writer` 时，错误信息会用

@@ -438,6 +438,8 @@ class CodexSessionReader:
         self,
         session_id: str,
         external_session_id: str | None = None,
+        *,
+        include_selections: bool = True,
     ) -> SessionState | None:
         cached = self.session_states.get(session_id)
         if cached is None and external_session_id is not None:
@@ -463,7 +465,14 @@ class CodexSessionReader:
                     error=cached.error,
                     metadata=cached.metadata,
                 )
+        if external_session_id is None and cached is not None:
+            external_session_id = cached.external_session_id
         native_activity = await self._read_native_activity(external_session_id)
+        # Do not let an older file projection overwrite a live event that
+        # reached the state cache while the disk read was in flight.
+        current = self.session_states.get(session_id)
+        if current is not None and current is not cached:
+            return current
         reconciled = reconcile_native_activity(
             session_id=session_id,
             external_session_id=external_session_id,
@@ -474,6 +483,8 @@ class CodexSessionReader:
             return reconciled
         if cached is not None:
             return cached
+        if not include_selections:
+            return None
         if external_session_id is None:
             return None
         selections = await self._read_session_selections(external_session_id)
@@ -643,6 +654,20 @@ def reconcile_native_activity(
         # connector already owns a newer turn or its unanswered interaction.
         return cached
     if native_activity.status == "running":
+        if (
+            cached is not None
+            and cached_status == "idle"
+            and cached_turn_id == native_activity.turn_id
+            and cached.metadata.get("source") in {
+                "codex.turn/completed",
+                "codex.turn/interrupted",
+                "codex.turn/cancelled",
+                "codex.session/interrupt",
+                "codex.session/interrupt.already-stopped",
+            }
+        ):
+            # Native history can briefly lag a successful stop/terminal event.
+            return cached
         if cached_status in {"waiting", "waiting_approval", "blocked"}:
             return cached
         return SessionState(

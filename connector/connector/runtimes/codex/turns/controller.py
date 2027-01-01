@@ -154,10 +154,17 @@ class CodexTurnController:
         self,
         session_id: str,
         reason: str | None = None,
+        *,
+        external_session_id: str | None = None,
+        turn_id: str | None = None,
+        native_turn: bool = False,
     ) -> RuntimeOperationResult:
         return await self.actions.interrupt_session(
             session_id=session_id,
             reason=reason,
+            external_session_id=external_session_id,
+            turn_id=turn_id,
+            native_turn=native_turn,
         )
 
     async def execute_command(

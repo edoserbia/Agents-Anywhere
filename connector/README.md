@@ -154,12 +154,13 @@ own app-server. Both IPC following (`ipcEnabled`) and the deep-link handoff
 router is scanned once at start and afterwards only on window activity. See
 [Codex IPC takeover](../docs/codex-ipc-takeover.md).
 
-A session that is still running is only ever *read* — no Codex window streams it
-unless the follower attached to it. The background scanner therefore re-reads an
-active session that has no IPC stream instead of waiting for it to go idle, which
-is what used to freeze its timeline for the whole length of a turn: a Codex CLI
-or app-server daemon runs the turn in another process, so nothing else reports
-the new items. The read interval is `activeSessionSyncIntervalSeconds` (default
+The connector observes both user-started turns and autonomous Codex goal
+continuations on threads in its own app-server. Stop attempts to pause the target
+thread's active goal before interrupting its current turn, without stopping the
+shared app-server. When another Codex process runs a turn without an IPC follower,
+the connector can read the thread but cannot control it. The background scanner
+re-reads that active session instead of waiting for it to go idle, so its timeline
+can advance. The read interval is `activeSessionSyncIntervalSeconds` (default
 120 seconds, `0` disables it and restores the old wait-for-idle behaviour) and
 grows with the measured cost of the previous read, so a multi-hundred-megabyte
 thread is read less often than a small one. Active reads publish

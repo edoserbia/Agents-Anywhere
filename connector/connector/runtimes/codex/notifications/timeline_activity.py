@@ -45,7 +45,13 @@ class CodexTimelineActivityHandler:
         - upserts one RuntimeTimelineItem through the host
         """
 
-        turn_id = event.turn_id or self.active_turn_ids.get(session_id)
+        active_turn_id = self.active_turn_ids.get(session_id)
+        turn_id = event.turn_id or active_turn_id
+        if active_turn_id is not None and turn_id != active_turn_id:
+            # Older ordinary-turn items can drain after the global stream has
+            # announced a goal continuation. Keep the current turn identity.
+            await self.host.timeline_item_upsert(item)
+            return
         if event.is_running_item_event and turn_id is not None:
             self.active_turn_ids[session_id] = turn_id
         cached = self.session_states.get(session_id)

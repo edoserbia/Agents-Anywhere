@@ -73,6 +73,7 @@ class CodexSteerTurnRequest:
 class CodexInterruptTurnRequest:
     thread_id: str
     turn_id: str
+    native: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +146,8 @@ class CodexRuntimeClient(Protocol):
         self,
         request: CodexInterruptTurnRequest,
     ) -> CodexTurnResult: ...
+    def owns_thread(self, thread_id: str) -> bool: ...
+    async def pause_active_goal(self, thread_id: str) -> bool: ...
     async def compact_thread(self, thread_id: str) -> CodexCompactResult: ...
     async def respond(
         self,

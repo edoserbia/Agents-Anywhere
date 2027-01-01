@@ -23,7 +23,7 @@
 
 **Agents Anywhere** 是跨设备的开源 Agent 工作台。连接运行 **Codex、Claude Code、DeepSeek Harness 或 Pi Agent** 的工作设备，在桌面、手机和 Web 查看会话、回复请求、管理文件与终端。Agent 在连接的工作设备上执行任务。
 
-**Pi Agent：** 请参照 [Pi 接入指南](docs/pi-agent.md)，并从 [2.3.0 下载页](https://closex.cc/download/) 更新。
+**Pi Agent：** 请参照 [Pi 接入指南](docs/pi-agent.md)，并从 [下载页](https://closex.cc/download/) 更新。
 
 ## 下载与入口
 
@@ -33,8 +33,8 @@
 
 | 平台 | 获取客户端 |
 | --- | --- |
-| **macOS** | [Universal DMG · 2.3.0](https://closex.cc/download/Agents%20Anywhere-2.3.0-universal.dmg) |
-| **Windows** | [x64 安装包 · 2.3.0](https://closex.cc/download/Agents%20Anywhere-2.3.0-x64.exe) |
+| **macOS** | [Universal DMG · 2.3.2](https://github.com/edoserbia/Agents-Anywhere/releases/download/v2.3.2/agents-anywhere-2.3.2-universal.dmg) |
+| **Windows** | [x64 安装包 · 2.3.2](https://github.com/edoserbia/Agents-Anywhere/releases/download/v2.3.2/agents-anywhere-2.3.2-x64.exe) |
 | **iOS / iPadOS** | [在 App Store 下载](https://apps.apple.com/cn/app/agents-anywhere/id6787125178) · [加入 TestFlight](https://testflight.apple.com/join/GKGaut99) |
 | **Android** | [APK · 2.3.0](https://closex.cc/download/agents-anywhere-2.3.0.apk) |
 | **Web** | [立即打开 Web](https://web.agents-anywhere.com) |
@@ -51,7 +51,7 @@
 - iOS / iPadOS：在 App Store 下载安装；也可以通过 TestFlight 安装测试版，以邀请页显示的可用状态为准。
 - Linux / headless：运行 Connector 接入工作设备，通过其他客户端操作。
 
-当前维护版本和 SHA256 校验和见 [2.3.0 下载页](https://closex.cc/download/)。2.3.0 macOS 包未公证，Windows 包未签名；iOS 本次未发新包。
+当前维护版本和 SHA256 校验和见 [下载页](https://closex.cc/download/)。2.3.2 修复 Codex goal 续跑后无法停止的问题，需要更新运行 Codex 的工作设备。macOS 包未公证，Windows 包未签名；Android 和 iOS 未发新包。
 
 各端的 PATCH 版本独立发布，数据库 schema revision 单独编号，见[版本号规则](docs/versioning.md)。发布范围见 [2.3.0 发布说明](docs/releases/2.3.0.md)。
 

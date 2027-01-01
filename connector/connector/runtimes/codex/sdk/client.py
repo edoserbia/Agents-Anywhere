@@ -135,6 +135,12 @@ class CodexRawThreadReadResponse(BaseModel):
     thread: dict[str, Any]
 
 
+class CodexGoalReply(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    goal: dict[str, Any] | None = None
+
+
 class CodexSdkClient:
     """Adapter from the Codex SDK client shape to the runtime client protocol.
 
@@ -539,7 +545,7 @@ class CodexSdkClient:
             if thread is not None:
                 self._remember_thread(thread)
             if thread_id is not None:
-                self._loaded_thread_ids.add(thread_id)
+                self._record_loaded_thread(thread_id)
             return CodexThreadResult(
                 thread_id=thread_id,
                 payload={"id": thread_id} if thread_id is not None else {},
@@ -568,7 +574,7 @@ class CodexSdkClient:
         self._remember_thread(thread)
         thread_id = id_of(thread)
         if thread_id is not None:
-            self._loaded_thread_ids.add(thread_id)
+            self._record_loaded_thread(thread_id)
         payload = thread_ref(thread)
         return CodexThreadResult(thread_id=thread_id, payload=payload)
 
@@ -667,10 +673,20 @@ class CodexSdkClient:
         payload = turn_action_result(result) or turn_ref(turn)
         return CodexTurnResult(turn_id=id_of(turn), payload=payload)
 
+    def owns_thread(self, thread_id: str) -> bool:
+        return thread_id in self._loaded_thread_ids
+
+    def _record_loaded_thread(self, thread_id: str) -> None:
+        self._loaded_thread_ids.add(thread_id)
+        if self._command_notifications:
+            self._command_notifications.enable(thread_id)
+
     async def interrupt_turn(
         self,
         request: CodexInterruptTurnRequest,
     ) -> CodexTurnResult:
+        if request.native:
+            return await self._interrupt_native_turn(request)
         turn = self._turn_handle(
             thread_id=request.thread_id,
             turn_id=request.turn_id,
@@ -679,9 +695,74 @@ class CodexSdkClient:
         payload = turn_action_result(result) or turn_ref(turn)
         return CodexTurnResult(turn_id=id_of(turn), payload=payload)
 
+    async def _interrupt_native_turn(
+        self,
+        request: CodexInterruptTurnRequest,
+    ) -> CodexTurnResult:
+        """Interrupt a turn the SDK operation did not start, such as a goal continuation."""
+
+        if not self.owns_thread(request.thread_id):
+            raise RuntimeConflictError("This AA Connector does not own the active Codex thread")
+        low_level = codex_low_level_client(self._client)
+        interrupt = getattr(low_level, "turn_interrupt", None)
+        if low_level is None or not callable(interrupt):
+            raise RuntimeInvalidRequestError(
+                "Codex SDK cannot interrupt a native goal turn"
+            )
+        await ensure_codex_initialized(self._client)
+        try:
+            result = await interrupt(request.thread_id, request.turn_id)
+        except MethodNotFoundError as exc:
+            raise RuntimeInvalidRequestError(
+                "Codex app-server does not support native turn interrupts"
+            ) from exc
+        except JsonRpcError as exc:
+            raise RuntimeInvalidRequestError(str(exc)) from exc
+        payload = turn_action_result(result) or {"turnId": request.turn_id}
+        return CodexTurnResult(turn_id=request.turn_id, payload=payload)
+
+    async def pause_active_goal(self, thread_id: str) -> bool:
+        """Pause an active native goal before interrupting its current turn."""
+
+        if not self.owns_thread(thread_id):
+            return False
+        low_level = codex_low_level_client(self._client)
+        request = getattr(low_level, "request", None)
+        if low_level is None or not callable(request):
+            return False
+        await ensure_codex_initialized(self._client)
+        try:
+            reply = await request(
+                "thread/goal/get",
+                {"threadId": thread_id},
+                response_model=CodexGoalReply,
+            )
+        except (MethodNotFoundError, JsonRpcError, TransportClosedError):
+            return False
+        goal = reply.goal
+        if not isinstance(goal, Mapping) or goal.get("status") != "active":
+            return False
+        try:
+            await request(
+                "thread/goal/set",
+                {"threadId": thread_id, "status": "paused"},
+                response_model=CodexGoalReply,
+            )
+        except MethodNotFoundError:
+            return False
+        except (JsonRpcError, TransportClosedError) as error:
+            logger.warning(
+                "codex goal pause failed thread_id={} error={}",
+                thread_id,
+                error,
+            )
+            return False
+        logger.info("codex native goal paused thread_id={}", thread_id)
+        return True
+
     async def compact_thread(self, thread_id: str) -> CodexCompactResult:
         await self.prepare_thread_for_write(
-            CodexResumeThreadRequest(thread_id=thread_id), observe_command=True
+            CodexResumeThreadRequest(thread_id=thread_id)
         )
         thread = self._thread_handle(thread_id)
         result = await thread.compact()
@@ -690,8 +771,6 @@ class CodexSdkClient:
     async def prepare_thread_for_write(
         self,
         request: CodexResumeThreadRequest,
-        *,
-        observe_command: bool = False,
     ) -> Any | None:
         """Recover only the safe preparation, before sending a user operation.
 
@@ -713,10 +792,6 @@ class CodexSdkClient:
                         {"threadId": request.thread_id, "includeTurns": False},
                         response_model=RootModel[dict[str, Any]],
                     )
-                # Recovery clears the old command router, so observe on every
-                # attempt, before resume notifications can arrive.
-                if observe_command:
-                    self._observe_command_thread(request.thread_id)
                 await self.ensure_thread_resumed(low_level, request)
             return low_level
 
@@ -748,11 +823,22 @@ class CodexSdkClient:
         if not callable(thread_resume):
             return
         generation = self._generation
+        notifications = self._command_notifications
+        if notifications:
+            # Resume can start a stored goal before the RPC reply arrives.
+            notifications.enable(request.thread_id)
         try:
             resumed = await thread_resume(
                 request.thread_id,
                 codex_thread_resume_params(request, self._model_gateway),
             )
+            thread_id = id_of(resumed.thread)
+            if generation != self._generation or thread_id != request.thread_id:
+                raise RuntimeError("Codex thread resume identity or connection changed")
+            thread = codex_async_thread(self._sdk, self._client, thread_id)
+            if thread is not None:
+                self._remember_thread(thread)
+            self._record_loaded_thread(thread_id)
         except JsonRpcError as exc:
             if exc.code == -32600 and "already has an active writer" in exc.message:
                 raise RuntimeConflictError(
@@ -762,14 +848,9 @@ class CodexSdkClient:
                     "本次消息尚未发送。"
                 ) from exc
             raise
-        thread_id = id_of(resumed.thread)
-        if generation != self._generation or thread_id != request.thread_id:
-            raise RuntimeError("Codex thread resume identity or connection changed")
-        thread = codex_async_thread(self._sdk, self._client, thread_id)
-        if thread is not None:
-            self._remember_thread(thread)
-        if thread_id is not None:
-            self._loaded_thread_ids.add(thread_id)
+        finally:
+            if notifications and not self.owns_thread(request.thread_id):
+                notifications.disable(request.thread_id)
 
     def _writer_hint_message(self, thread_id: str) -> str:
         """Name the client holding the thread so "release it" is actionable.
@@ -784,19 +865,6 @@ class CodexSdkClient:
         except Exception:  # noqa: BLE001 - diagnostic only
             return ""
         return f"当前占用者：{holder}。" if holder else ""
-
-    def _observe_command_thread(self, thread_id: str) -> None:
-        if self._command_notifications:
-            ordinary = tuple(
-                turn_id
-                for turn_id in self._stream_tasks
-                if (turn := self._turns.get(turn_id)) is not None
-                and (
-                    getattr(turn, "thread_id", None) == thread_id
-                    or self._turns.get(thread_id) is turn
-                )
-            )
-            self._command_notifications.enable(thread_id, ordinary)
 
     async def ensure_thread_resumed_for_turn(
         self,

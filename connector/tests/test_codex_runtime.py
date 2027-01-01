@@ -103,6 +103,8 @@ from connector.runtimes.codex.sdk.runtime_client import (
     CodexTurnResult,
 )
 from connector.runtimes.codex.sdk.shapes import notification_dict, thread_ref
+from connector.runtimes.codex.sessions.history_index import NativeThreadActivity
+from connector.runtimes.codex.sessions.reader import CodexSessionReader
 from connector.runtimes.codex.timeline.accumulator import CodexTimelineAccumulator
 from connector.runtimes.codex.timeline.agent_calls import codex_agent_call_content
 from connector.runtimes.codex.timeline.identity import (
@@ -438,6 +440,9 @@ class FakeCodexClient:
         self.started = False
         self.stopped = False
         self.requests: list[tuple[str, dict[str, Any]]] = []
+        self.interrupt_requests: list[CodexInterruptTurnRequest] = []
+        self.goal_pauses: list[str] = []
+        self.owned_threads: set[str] = set()
         self.responses: list[tuple[str | int, dict[str, Any]]] = []
         self.response_error: Exception | None = None
         self.handler: Any | None = None
@@ -647,6 +652,7 @@ class FakeCodexClient:
         self,
         request: CodexInterruptTurnRequest,
     ) -> CodexTurnResult:
+        self.interrupt_requests.append(request)
         result = self.record_request(
             "turn/interrupt",
             {
@@ -656,6 +662,13 @@ class FakeCodexClient:
         )
         turn = result["turn"]
         return CodexTurnResult(turn_id=turn["id"], payload=turn)
+
+    def owns_thread(self, thread_id: str) -> bool:
+        return thread_id in self.owned_threads
+
+    async def pause_active_goal(self, thread_id: str) -> bool:
+        self.goal_pauses.append(thread_id)
+        return True
 
     async def compact_thread(self, thread_id: str) -> CodexCompactResult:
         result = self.record_request("thread/compact/start", {"threadId": thread_id})
@@ -1930,6 +1943,159 @@ async def _test_codex_runtime_reports_idle_after_no_active_turn() -> None:
     assert capabilities[CAPABILITY_SESSION_INTERRUPT].unavailable_reason == (
         "no_active_turn"
     )
+
+
+def test_codex_runtime_reports_native_goal_turn_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asyncio.run(
+        _test_codex_runtime_reports_native_goal_turn_capabilities(monkeypatch)
+    )
+
+
+async def _test_codex_runtime_reports_native_goal_turn_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FakeCodexClient()
+    client.owned_threads.add("thread_1")
+    runtime = CodexRuntime(config=_config(), host=FakeHost(), client=client)
+    await runtime._session_states.update(
+        session_id="sess_1",
+        external_session_id="thread_1",
+        status="idle",
+        metadata={"source": "codex.turn/completed", "turn_id": "turn_old"},
+    )
+
+    async def running_native_activity(
+        self: CodexSessionReader,
+        external_session_id: str | None,
+    ) -> NativeThreadActivity:
+        assert external_session_id == "thread_1"
+        return NativeThreadActivity(
+            "running",
+            "native_goal_turn",
+            "inProgress",
+            "owner",
+        )
+
+    monkeypatch.setattr(
+        CodexSessionReader,
+        "_read_native_activity",
+        running_native_activity,
+    )
+    capability_set = await runtime.get_session_capabilities("sess_1", "thread_1")
+    capabilities = {
+        capability.capability_id: capability
+        for capability in capability_set.capabilities
+    }
+
+    assert capabilities[CAPABILITY_SESSION_INTERRUPT].available is True
+    assert capabilities[CAPABILITY_SESSION_INTERRUPT].unavailable_reason is None
+    assert capabilities[CAPABILITY_SESSION_SEND_MESSAGE].available is False
+    assert capabilities[CAPABILITY_SESSION_SEND_MESSAGE].unavailable_reason == (
+        "session_running"
+    )
+    assert capabilities[CAPABILITY_SESSION_STEER].available is False
+    assert capabilities[CAPABILITY_SESSION_STEER].unavailable_reason == (
+        "native_turn_not_steerable"
+    )
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_codex_runtime_interrupts_native_goal_turn_only_if_owned(
+    monkeypatch: pytest.MonkeyPatch, owned: bool,
+) -> None:
+    asyncio.run(_test_codex_runtime_interrupts_native_goal_turn(monkeypatch, owned))
+
+
+async def _test_codex_runtime_interrupts_native_goal_turn(
+    monkeypatch: pytest.MonkeyPatch, owned: bool,
+) -> None:
+    client = FakeCodexClient()
+    if owned:
+        client.owned_threads.add("thread_1")
+    host = FakeHost()
+    runtime = CodexRuntime(config=_config(), host=host, client=client)
+    await runtime._session_states.update(
+        session_id="sess_1",
+        external_session_id="thread_1",
+        status="idle",
+        metadata={"source": "codex.turn/completed", "turn_id": "turn_old"},
+    )
+
+    async def running_native_activity(
+        self: CodexSessionReader,
+        external_session_id: str | None,
+    ) -> NativeThreadActivity:
+        assert external_session_id == "thread_1"
+        return NativeThreadActivity(
+            "running",
+            "native_goal_turn",
+            "inProgress",
+            "owner",
+        )
+
+    monkeypatch.setattr(
+        CodexSessionReader,
+        "_read_native_activity",
+        running_native_activity,
+    )
+    result = await runtime.interrupt_session("sess_1")
+
+    if not owned:
+        assert result.ok is False
+        assert result.code == "codex_active_thread_not_owned"
+        assert not client.goal_pauses
+        assert not client.interrupt_requests
+        return
+
+    assert result.ok is True
+    assert result.result["interrupted"] is True
+    assert client.goal_pauses == ["thread_1"]
+    assert client.interrupt_requests[-1].thread_id == "thread_1"
+    assert client.interrupt_requests[-1].turn_id == "native_goal_turn"
+    assert client.interrupt_requests[-1].native is True
+    assert host.state_updates[-1]["status"] == "idle"
+    # The history read still shows the already-interrupted turn.
+    caps = capability_map(await runtime.get_session_capabilities("sess_1", "thread_1"))
+    assert caps[CAPABILITY_SESSION_SEND_MESSAGE].available is True
+    assert caps[CAPABILITY_SESSION_INTERRUPT].available is False
+
+
+def test_codex_goal_continuation_keeps_controls_when_previous_events_arrive_late():
+    async def run():
+        client = FakeCodexClient()
+        host = FakeHost()
+        runtime = CodexRuntime(config=_config(), host=host, client=client)
+        await runtime.start_turn("sess_1", "thread_1", "start goal")
+
+        async def event(method: str, turn_id: str, **params: Any) -> None:
+            await runtime._handle_notification({
+                "method": method,
+                "params": {"threadId": "thread_1", "turnId": turn_id, **params},
+            })
+
+        await event("turn/started", "goal-turn")
+        await event(
+            "item/started", "turn_new",
+            item={"id": "old-item", "type": "agentMessage", "text": "old"},
+        )
+        await event("turn/completed", "turn_new")
+        capabilities = capability_map(host.session_capability_updates[-1])
+        assert capabilities[CAPABILITY_SESSION_INTERRUPT].available is True
+        assert capabilities[CAPABILITY_SESSION_SEND_MESSAGE].available is False
+
+        busy = await runtime.start_turn("sess_1", "thread_1", "wait")
+        assert busy.code == "session_running"
+        await runtime.start_turn("sess_2", "thread_2", "unrelated")
+        stopped = await runtime.interrupt_session("sess_1")
+        assert stopped.result["interrupted"] is True
+        assert client.goal_pauses == ["thread_1"]
+        assert [req.turn_id for req in client.interrupt_requests] == ["goal-turn"]
+        assert (await runtime.get_session_state("sess_2")).status == "running"
+        assert (await runtime.start_turn("sess_1", "thread_1", "continue")).ok
+
+    asyncio.run(run())
 
 
 def test_codex_runtime_lists_sessions_from_thread_list() -> None:

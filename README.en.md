@@ -23,7 +23,7 @@
 
 **Agents Anywhere** is an open-source agent workbench across your devices. Connect a work machine running **Codex, Claude Code, DeepSeek Harness or Pi Agent**, then view sessions, respond to requests, manage files and use terminals from desktop, mobile and Web. Agents execute tasks on the connected work machine.
 
-**Pi Agent:** See the [Pi setup guide](docs/pi-agent.md) and the [2.3.0 download page](https://closex.cc/download/).
+**Pi Agent:** See the [Pi setup guide](docs/pi-agent.md) and the [download page](https://closex.cc/download/).
 
 ## Downloads and access
 
@@ -33,8 +33,8 @@ Install the desktop client on your work machine, then access it from your phone,
 
 | Platform | Get the client |
 | --- | --- |
-| **macOS** | [Universal DMG · 2.3.0](https://closex.cc/download/Agents%20Anywhere-2.3.0-universal.dmg) |
-| **Windows** | [x64 installer · 2.3.0](https://closex.cc/download/Agents%20Anywhere-2.3.0-x64.exe) |
+| **macOS** | [Universal DMG · 2.3.2](https://github.com/edoserbia/Agents-Anywhere/releases/download/v2.3.2/agents-anywhere-2.3.2-universal.dmg) |
+| **Windows** | [x64 installer · 2.3.2](https://github.com/edoserbia/Agents-Anywhere/releases/download/v2.3.2/agents-anywhere-2.3.2-x64.exe) |
 | **iOS / iPadOS** | [Download on the App Store](https://apps.apple.com/cn/app/agents-anywhere/id6787125178) · [Join TestFlight](https://testflight.apple.com/join/GKGaut99) |
 | **Android** | [APK · 2.3.0](https://closex.cc/download/agents-anywhere-2.3.0.apk) |
 | **Web** | [Open Web](https://web.agents-anywhere.com) |
@@ -51,7 +51,7 @@ See the [download page](https://www.agents-anywhere.com/en/download) for platfor
 - iOS / iPadOS: download from the App Store, or install the beta through TestFlight; beta availability is shown on the invitation page.
 - Linux / headless: run the Connector on the work machine and control it from another client.
 
-See the [2.3.0 download page](https://closex.cc/download/) for the maintained builds and SHA256 checksums. The 2.3.0 macOS build is not notarized, Windows is unsigned, and there is no new iOS build for this release.
+See the [download page](https://closex.cc/download/) for the maintained builds and SHA256 checksums. Version 2.3.2 fixes stopping a Codex goal continuation on the machine running Codex. The macOS build is not notarized, Windows is unsigned, and no new Android or iOS build ships in this release.
 
 Clients and services release PATCH versions independently, and database schema revisions are numbered separately. See the [versioning rules](docs/versioning.md) and [2.3.0 release notes](docs/releases/2.3.0.md).
 

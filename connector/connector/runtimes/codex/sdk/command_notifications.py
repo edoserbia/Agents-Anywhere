@@ -1,4 +1,4 @@
-"""Route native command turns without competing with ordinary SDK turn streams."""
+"""Route autonomous and command turns alongside ordinary SDK turn streams."""
 
 from __future__ import annotations
 
@@ -85,7 +85,8 @@ class LowLevelTurnHandle:
 class CommandNotifications:
     """SDK 0.144 buffers unregistered turns and drops their terminal events.
 
-    Divert command turns into its global queue before that buffering. Ordinary
+    Divert native goal continuations and command turns into its global queue
+    before that buffering. Ordinary
     turn/start still owns its SDK stream; early events wait for the start ACK so
     their physical turn ID, rather than timing, determines their destination.
     The reader thread and asyncio caller synchronize only this routing state.
@@ -109,10 +110,14 @@ class CommandNotifications:
             return None
         return cls(router)
 
-    def enable(self, thread_id: str, ordinary_turn_ids: tuple[str, ...] = ()) -> None:
+    def enable(self, thread_id: str) -> None:
         with self._lock:
             self._threads.add(thread_id)
-            self._ordinary.update((thread_id, turn_id) for turn_id in ordinary_turn_ids)
+
+    def disable(self, thread_id: str) -> None:
+        with self._lock:
+            self._threads.discard(thread_id)
+            self._ordinary = {key for key in self._ordinary if key[0] != thread_id}
 
     def clear(self) -> None:
         with self._lock:
@@ -142,8 +147,7 @@ class CommandNotifications:
 
     def begin_turn(self, thread_id: str) -> None:
         with self._lock:
-            # A first command can enable observation while turn/start is waiting
-            # for its ACK. Keep this boundary even before commands are enabled.
+            # Only the ACK identifies which physical turn this request started.
             if thread_id in self._starting:
                 raise RuntimeError("An ordinary Codex turn is already starting")
             self._starting[thread_id] = []

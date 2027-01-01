@@ -529,18 +529,31 @@ class CodexRuntime(AgentRuntime):
         session_id: str,
         external_session_id: str | None = None,
     ) -> RuntimeCapabilitySet:
-        """Report session capabilities from facts already known to this process.
-
-        Availability depends on the cached session status, the active-turn fact and
-        the native thread binding. A cold thread read here would fetch selections
-        this set never uses, so the cache is the only state source.
-        """
+        """Reconcile activity without loading a thread or fetching selections."""
 
         state = self._session_states.get(session_id)
         if state is None and external_session_id is not None:
             state = self._session_states.get_by_external_session_id(
                 external_session_id
             )
+        if session_id not in self._active_turn_ids:
+            live_state = await self._session_reader.get_session_state(
+                session_id,
+                external_session_id,
+                include_selections=False,
+            )
+            if live_state is not None:
+                state = live_state
+        return self._session_capability_set(session_id, external_session_id, state)
+
+    def _session_capability_set(
+        self,
+        session_id: str,
+        external_session_id: str | None,
+        state: SessionState | None,
+    ) -> RuntimeCapabilitySet:
+        tracked_turn = session_id in self._active_turn_ids
+        native_turn = not tracked_turn and self._owned_native_turn_id(state) is not None
         context = codex_capability_context(
             connector_id=self.host.connector_id,
             revision=self.config.revision,
@@ -548,9 +561,20 @@ class CodexRuntime(AgentRuntime):
             session_id=session_id,
             external_session_id=external_session_id,
             state=state,
-            has_active_turn=session_id in self._active_turn_ids,
+            has_active_turn=tracked_turn or native_turn,
+            native_active_turn=native_turn,
         )
         return codex_session_capabilities(context)
+
+    def _owned_native_turn_id(self, state: SessionState | None) -> str | None:
+        if (
+            state is None
+            or state.external_session_id is None
+            or self.client is None
+            or not self.client.owns_thread(state.external_session_id)
+        ):
+            return None
+        return _native_active_turn_id(state)
 
     async def publish_runtime_capabilities(self) -> None:
         """Publish current runtime-scoped capabilities.
@@ -573,16 +597,9 @@ class CodexRuntime(AgentRuntime):
         - sends a session capability update through the host client
         """
 
-        context = codex_capability_context(
-            connector_id=self.host.connector_id,
-            revision=self.config.revision,
-            client_available=self.client is not None,
-            session_id=state.session_id,
-            external_session_id=state.external_session_id,
-            state=state,
-            has_active_turn=state.session_id in self._active_turn_ids,
+        await self.host.session_capabilities_update(
+            self._session_capability_set(state.session_id, state.external_session_id, state)
         )
-        await self.host.session_capabilities_update(codex_session_capabilities(context))
         if self.ipc_owner is not None:
             self.ipc_owner.notify_state(state)
 
@@ -720,10 +737,53 @@ class CodexRuntime(AgentRuntime):
             controller = self._ipc_controller()
             assert controller is not None
             return await controller.interrupt_session(session_id=session_id, thread=thread)
+
+        state = self._session_states.get(session_id)
+        tracked_turn_id = self._active_turn_ids.get(session_id)
+        if tracked_turn_id is None:
+            state = await self._session_reader.get_session_state(
+                session_id, include_selections=False
+            )
+            tracked_turn_id = self._active_turn_ids.get(session_id)
+        native_turn_id = self._owned_native_turn_id(state)
+        external_session_id = state.external_session_id if state is not None else None
+        if (
+            tracked_turn_id is None
+            and native_turn_id is None
+            and _native_active_turn_id(state) is not None
+        ):
+            return RuntimeOperationResult(
+                ok=False,
+                code="codex_active_thread_not_owned",
+                message="Stop this turn in the Codex client that owns the thread.",
+                result={"interrupted": False},
+            )
+        if tracked_turn_id is not None or native_turn_id is not None:
+            await self._pause_active_goal(external_session_id)
+            # The current turn can complete and the goal can begin another
+            # while we wait for the pause. Use the newly announced turn if so.
+            tracked_turn_id = self._active_turn_ids.get(session_id)
         return await self._turns.interrupt_session(
             session_id=session_id,
             reason=reason,
+            external_session_id=external_session_id,
+            turn_id=tracked_turn_id or native_turn_id,
+            native_turn=tracked_turn_id is None and native_turn_id is not None,
         )
+
+    async def _pause_active_goal(self, external_session_id: str | None) -> None:
+        """Pause a native Codex goal so stopping the turn actually stops it."""
+
+        if external_session_id is None or self.client is None:
+            return
+        try:
+            await self.client.pause_active_goal(external_session_id)
+        except Exception as error:  # noqa: BLE001 - still try to stop the turn
+            logger.warning(
+                "codex goal pause before stop failed thread_id={} error={}",
+                external_session_id,
+                error,
+            )
 
     async def update_session_selections(
         self,
@@ -847,3 +907,14 @@ class CodexRuntime(AgentRuntime):
 def _followed(follower: Any, thread_id: str) -> bool:
     thread = follower.get(thread_id)
     return thread is not None and thread.status == "following"
+
+
+def _native_active_turn_id(state: SessionState | None) -> str | None:
+    if (
+        state is None
+        or state.status != "running"
+        or state.metadata.get("source") != "codex.thread_history.state"
+    ):
+        return None
+    turn_id = state.metadata.get("turn_id")
+    return turn_id if isinstance(turn_id, str) and turn_id else None

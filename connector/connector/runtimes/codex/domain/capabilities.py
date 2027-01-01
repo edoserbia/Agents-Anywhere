@@ -39,6 +39,7 @@ class CodexCapabilityContext:
     external_session_id: str | None = None
     status: RuntimeStatus = "idle"
     has_active_turn: bool = False
+    native_active_turn: bool = False
     ipc_attached: bool = False
 
 
@@ -157,6 +158,7 @@ def codex_capability_context(
     external_session_id: str | None = None,
     state: SessionState | None = None,
     has_active_turn: bool = False,
+    native_active_turn: bool = False,
 ) -> CodexCapabilityContext:
     status = state.status if state is not None else "idle"
     resolved_external_session_id = (
@@ -171,6 +173,7 @@ def codex_capability_context(
         external_session_id=resolved_external_session_id,
         status=status,
         has_active_turn=has_active_turn,
+        native_active_turn=native_active_turn,
         ipc_attached=ipc_attached,
     )
 
@@ -231,6 +234,7 @@ def session_can_steer(context: CodexCapabilityContext) -> bool:
         session_loaded(context)
         and context.has_active_turn
         and context.status == "running"
+        and not context.native_active_turn
     )
 
 
@@ -282,4 +286,6 @@ def steer_unavailable_reason(context: CodexCapabilityContext) -> str | None:
         return active_turn_reason
     if context.status != "running":
         return f"session_{context.status}"
+    if context.native_active_turn:
+        return "native_turn_not_steerable"
     return None

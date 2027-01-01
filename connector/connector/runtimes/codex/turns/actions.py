@@ -72,6 +72,13 @@ class CodexTurnActions:
             "missing",
         }:
             return _source_failure_result(cached_source)
+        if session_id in self.active_turn_ids:
+            return RuntimeOperationResult(
+                ok=False,
+                code="session_running",
+                message="Codex already has an active turn.",
+                result={"externalSessionId": external_session_id},
+            )
         await self.ensure_started()
         effective_selections = dict(selections or {})
         if not effective_selections:
@@ -139,6 +146,13 @@ class CodexTurnActions:
                 external_session_id=external_session_id,
                 error=exc,
             )
+            if session_id in self.active_turn_ids:
+                # A native turn can start after the Server's idle check. A
+                # failed send must not replace its already-published state.
+                self.pending_messages.pending_message_by_client_id(
+                    external_session_id, client_message_id
+                )
+                raise
             if source_observation is not None:
                 self.pending_messages.pending_message_by_client_id(
                     external_session_id,
@@ -178,22 +192,25 @@ class CodexTurnActions:
                 },
             )
         if turn_id is not None:
-            self.active_turn_ids[session_id] = turn_id
             self.pending_messages.bind_turn(
                 external_session_id=external_session_id,
                 client_message_id=client_message_id,
                 turn_id=turn_id,
             )
-        await self._set_session_state(
-            session_id=session_id,
-            external_session_id=external_session_id,
-            status="running",
-            selections=effective_selections,
-            metadata={
-                "source": "codex.turn/start",
-                **({"turn_id": turn_id} if turn_id else {}),
-            },
-        )
+        # A continuation can already be active when this older start returns.
+        if self.active_turn_ids.get(session_id) in {None, turn_id}:
+            if turn_id is not None:
+                self.active_turn_ids[session_id] = turn_id
+            await self._set_session_state(
+                session_id=session_id,
+                external_session_id=external_session_id,
+                status="running",
+                selections=effective_selections,
+                metadata={
+                    "source": "codex.turn/start",
+                    **({"turn_id": turn_id} if turn_id else {}),
+                },
+            )
         return RuntimeOperationResult(
             ok=True,
             result={
@@ -327,12 +344,19 @@ class CodexTurnActions:
         self,
         session_id: str,
         reason: str | None = None,
+        *,
+        external_session_id: str | None = None,
+        turn_id: str | None = None,
+        native_turn: bool = False,
     ) -> RuntimeOperationResult:
         _ = reason
         state = self.session_states.get(session_id)
-        external_session_id = state.external_session_id if state is not None else None
-        turn_id = self.active_turn_ids.get(session_id)
-        if turn_id is None:
+        external_session_id = external_session_id or (
+            state.external_session_id if state is not None else None
+        )
+        active_turn_id = turn_id or self.active_turn_ids.get(session_id)
+        if active_turn_id is None:
+            self.active_turn_ids.pop(session_id, None)
             await self._set_session_state(
                 session_id=session_id,
                 external_session_id=external_session_id,
@@ -353,13 +377,20 @@ class CodexTurnActions:
             await self.client.interrupt_turn(
                 CodexInterruptTurnRequest(
                     thread_id=external_session_id,
-                    turn_id=turn_id,
+                    turn_id=active_turn_id,
+                    native=native_turn,
                 )
             )
         except (RuntimeError, RuntimeInvalidRequestError) as exc:
             soft_reason = soft_codex_unavailable_reason(str(exc))
-            if soft_reason is None:
+            if soft_reason is None or (native_turn and soft_reason == "thread_not_found"):
                 raise
+            if self.active_turn_ids.get(session_id) not in {None, active_turn_id}:
+                return RuntimeOperationResult(
+                    ok=False, code="codex_active_turn_changed",
+                    message="The active Codex turn changed; retry stopping the session.",
+                    result={"interrupted": False},
+                )
             self.active_turn_ids.pop(session_id, None)
             await self.close_blocking_notices_for_interrupted_session(session_id)
             await self._set_session_state(
@@ -369,6 +400,7 @@ class CodexTurnActions:
                 metadata={
                     "source": "codex.session/interrupt.already-stopped",
                     "reason": soft_reason,
+                    "turn_id": active_turn_id,
                 },
             )
             return RuntimeOperationResult(
@@ -378,14 +410,16 @@ class CodexTurnActions:
                     "alreadyStopped": True,
                 },
             )
-        self.active_turn_ids.pop(session_id, None)
-        await self.close_blocking_notices_for_interrupted_session(session_id)
-        await self._set_session_state(
-            session_id=session_id,
-            external_session_id=external_session_id,
-            status="idle",
-            metadata={"source": "codex.session/interrupt"},
-        )
+        if self.active_turn_ids.get(session_id) in {None, active_turn_id}:
+            self.active_turn_ids.pop(session_id, None)
+            await self.close_blocking_notices_for_interrupted_session(session_id)
+            if session_id not in self.active_turn_ids:
+                await self._set_session_state(
+                    session_id=session_id,
+                    external_session_id=external_session_id,
+                    status="idle",
+                    metadata={"source": "codex.session/interrupt", "turn_id": active_turn_id},
+                )
         return RuntimeOperationResult(
             ok=True,
             result={

@@ -93,7 +93,7 @@ class CodexTurnLifecycleHandler:
             session_id=session_id,
             external_session_id=thread_id,
             status="idle",
-            metadata={"source": f"codex.{method}"},
+            metadata={"source": f"codex.{method}", "turn_id": turn_id},
         )
 
     async def handle_turn_failed(

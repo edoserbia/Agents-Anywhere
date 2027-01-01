@@ -14,6 +14,7 @@ import pytest
 from openai_codex import (
     AsyncCodex,
     CodexConfig,
+    JsonRpcError,
     MethodNotFoundError,
     TransportClosedError,
 )
@@ -229,6 +230,71 @@ def lifecycle(turn_id, *, completed=False):
             },
         },
     }
+
+
+@pytest.mark.parametrize("new_thread", [False, True])
+def test_goal_continuation_is_observed_without_a_prior_slash_command(
+    tmp_path, new_thread
+):
+    async def run():
+        async with fixture(tmp_path) as (client, wire, sdk):
+            if new_thread:
+                await client.start_thread(CodexStartThreadRequest())
+            await client.start_turn(CodexStartTurnRequest("thread", "set a goal"))
+            wire.configure(
+                before={
+                    "test/notify": [
+                        lifecycle("ordinary", completed=True),
+                        lifecycle("goal-turn"),
+                    ]
+                }
+            )
+            await wire.flush(sdk)
+            await wire.notified(3)
+            assert any(
+                event.is_turn_started and event.turn_id == "goal-turn"
+                for event in wire.events
+            )
+            async with asyncio.timeout(2):
+                while client._stream_tasks:
+                    await asyncio.sleep(0.001)
+
+            wire.configure(
+                before={"turn/interrupt": [lifecycle("goal-turn", completed=True)]}
+            )
+            await client.interrupt_turn(CodexInterruptTurnRequest("thread", "goal-turn"))
+            await wire.notified(4)
+            assert wire.events[-1].turn_id == "goal-turn"
+            assert wire.events[-1].is_terminal_turn
+            assert wire.calls("turn/interrupt") == [
+                {"threadId": "thread", "turnId": "goal-turn"}
+            ]
+            assert not wire.calls("thread/compact/start")
+            assert_no_native_turn_buffers(sdk)
+
+    asyncio.run(run())
+
+
+def test_goal_turn_already_starting_when_thread_resume_replies(tmp_path):
+    async def run():
+        async with fixture(tmp_path) as (client, wire, sdk):
+            wire.configure(
+                before={"thread/resume": [lifecycle("goal-turn")]},
+                errors={"turn/start": {"code": -32600, "message": "turn already active"}},
+            )
+            with pytest.raises(JsonRpcError, match="turn already active"):
+                await client.start_turn(CodexStartTurnRequest("thread", "hello"))
+            await wire.notified(1)
+            assert any(
+                event.is_turn_started and event.turn_id == "goal-turn"
+                for event in wire.events
+            )
+            wire.configure(before={"test/notify": [lifecycle("goal-turn", completed=True)]})
+            await wire.flush(sdk)
+            await wire.notified(2)
+            assert_no_native_turn_buffers(sdk)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("start", [False, True])
@@ -560,5 +626,53 @@ def test_cached_thread_recovers_after_real_stdio_process_exits(tmp_path):
             assert len(wire.calls("thread/resume")) == 1
             assert len(wire.calls("turn/start")) == 1
             assert wire.calls("turn/start")[0]["clientUserMessageId"] == "wake-message"
+
+    asyncio.run(run())
+
+
+def test_native_turn_interrupt_does_not_require_a_sdk_turn_handle(tmp_path):
+    async def run():
+        async with fixture(tmp_path) as (client, wire, sdk):
+            await client.start_thread(CodexStartThreadRequest())
+            result = await client.interrupt_turn(
+                CodexInterruptTurnRequest("thread", "goal-turn", native=True)
+            )
+
+            assert result.turn_id == "goal-turn"
+            assert wire.calls("turn/interrupt") == [
+                {"threadId": "thread", "turnId": "goal-turn"}
+            ]
+            assert_no_native_turn_buffers(sdk)
+
+    asyncio.run(run())
+
+
+def test_pause_active_goal_queries_the_native_goal_before_pausing(tmp_path):
+    async def run():
+        async with fixture(tmp_path) as (client, wire, _):
+            await client.start_thread(CodexStartThreadRequest())
+            wire.configure(
+                results={
+                    "thread/goal/get": {
+                        "goal": {
+                            "threadId": "thread",
+                            "objective": "finish the task",
+                            "status": "active",
+                            "createdAt": 1,
+                            "updatedAt": 2,
+                            "timeUsedSeconds": 0,
+                            "tokensUsed": 0,
+                        }
+                    }
+                }
+            )
+
+            paused = await client.pause_active_goal("thread")
+
+            assert paused is True
+            assert len(wire.calls("thread/goal/get")) == 1
+            assert wire.calls("thread/goal/set") == [
+                {"threadId": "thread", "status": "paused"}
+            ]
 
     asyncio.run(run())
